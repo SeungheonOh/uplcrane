@@ -14,17 +14,23 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::HashMap;
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::ast::{Builtin, Constant, EvalError, EvalResult, ExBudget, Name, Term, cost};
-use crate::ir::{FuncId, FuncKind, IrExpr, IrFunc, IrModule, ReadbackInfo, VarRef};
+use crate::ast::{Builtin, Constant, EvalError, EvalResult, ExBudget, Name, Program, Term, cost};
+use crate::baseline_jit::{
+    BaselineCompiledProgram, BaselineStats, BaselineStubs, compile_baseline_with_pools,
+};
+use crate::flat_ast::FlatAst;
+use crate::ir::{
+    FuncId, FuncKind, IrExpr, IrFunc, IrModule, ReadbackInfo, VarRef, lower_program,
+};
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
-    CTX_OFF_CPU_BUDGET, CTX_OFF_MEM_BUDGET, DELAY_HEADER_SIZE, HEAP_CONSTR, HEAP_LIST, ListObj,
-    RuntimeCtx, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE, VAL_TRUE,
-    VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
+    CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_MEM_BUDGET, DELAY_HEADER_SIZE, HEAP_CONSTR,
+    HEAP_LIST, ListObj, RuntimeCtx, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE,
+    VAL_TRUE, VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
     rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error, rt_force_slow, rt_make_builtin,
     rt_out_of_budget, rt_type_error,
 };
@@ -66,7 +72,7 @@ pub struct JitCompileError {
 }
 
 impl JitCompileError {
-    fn new(msg: impl Into<String>) -> Self {
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
         }
@@ -83,7 +89,7 @@ impl std::error::Error for JitCompileError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
-enum RtHelper {
+pub(crate) enum RtHelper {
     AllocSlow = 0,
     Const = 1,
     MakeBuiltin = 2,
@@ -102,7 +108,7 @@ enum RtHelper {
 }
 
 impl RtHelper {
-    fn addr(index: u32) -> Result<usize, JitCompileError> {
+    pub(crate) fn addr(index: u32) -> Result<usize, JitCompileError> {
         Ok(match index {
             0 => rt_alloc_slow as *const () as usize,
             1 => rt_const as *const () as usize,
@@ -124,9 +130,9 @@ impl RtHelper {
     }
 }
 
-struct JitMemory {
-    base: *mut u8,
-    size: usize,
+pub(crate) struct JitMemory {
+    pub(crate) base: *mut u8,
+    pub(crate) size: usize,
 }
 
 // Machine code bytes inside `JitMemory` are immutable and thread-safe once finalized.
@@ -145,11 +151,11 @@ impl Drop for JitMemory {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
-    fn pthread_jit_write_protect_np(enabled: libc::c_int);
-    fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+    pub(crate) fn pthread_jit_write_protect_np(enabled: libc::c_int);
+    pub(crate) fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
-struct CompiledObj {
+pub(crate) struct CompiledObj {
     code: Vec<u8>,
     relocs: Vec<FinalizedMachReloc>,
     user_funcs: Vec<UserExternalName>,
@@ -319,29 +325,247 @@ impl JitMemory {
     }
 }
 
-struct LazySlab {
-    mem: JitMemory,
-    cursor: usize,
+pub(crate) const STANDARD_SLAB_BYTES: usize = 512 * 1024;
+
+pub(crate) struct SlabPool {
+    free: Mutex<Vec<JitMemory>>,
+    pub(crate) page_size: usize,
+    pub(crate) rwx_allowed: AtomicBool,
 }
 
-struct LazyCodePool {
+impl SlabPool {
+    pub(crate) fn new() -> Self {
+        let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
+        Self {
+            free: Mutex::new(Vec::new()),
+            page_size,
+            rwx_allowed: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn standard_slab_size(&self) -> usize {
+        ((STANDARD_SLAB_BYTES + self.page_size - 1) / self.page_size) * self.page_size
+    }
+
+    pub(crate) fn acquire(&self, min_size: usize) -> Result<Option<JitMemory>, JitCompileError> {
+        let std_size = self.standard_slab_size();
+        if min_size <= std_size {
+            if let Some(slab) = self.free.lock().expect("slab pool lock").pop() {
+                return Ok(Some(slab));
+            }
+        }
+        let alloc_size = ((min_size.max(STANDARD_SLAB_BYTES) + self.page_size - 1) / self.page_size)
+            * self.page_size;
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+
+        if base == libc::MAP_FAILED {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                self.rwx_allowed.store(false, Ordering::Relaxed);
+                return Ok(None);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            return Err(JitCompileError::new("mmap MAP_JIT failed for slab pool"));
+        }
+
+        Ok(Some(JitMemory {
+            base: base as *mut u8,
+            size: alloc_size,
+        }))
+    }
+
+    pub(crate) fn release(&self, mem: JitMemory) {
+        if mem.size == self.standard_slab_size() {
+            let mut guard = self.free.lock().expect("slab pool lock");
+            if guard.len() < 64 {
+                guard.push(mem);
+            }
+        }
+    }
+}
+
+pub(crate) struct LazySlab {
+    mem: JitMemory,
+    cursor: usize,
+    recyclable: bool,
+}
+
+pub(crate) struct LazyCodePool {
     slabs: Vec<LazySlab>,
     page_size: usize,
+    slab_pool: Option<Arc<SlabPool>>,
     #[allow(dead_code)]
     rwx_allowed: bool,
 }
 
+impl Drop for LazyCodePool {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.slab_pool {
+            for s in self.slabs.drain(..) {
+                if s.recyclable {
+                    pool.release(s.mem);
+                }
+            }
+        }
+    }
+}
+
 impl LazyCodePool {
-    fn new() -> Self {
+    pub(crate) fn new_with_pool(slab_pool: Arc<SlabPool>) -> Self {
+        Self {
+            slabs: Vec::new(),
+            page_size: slab_pool.page_size,
+            rwx_allowed: slab_pool.rwx_allowed.load(Ordering::Relaxed),
+            slab_pool: Some(slab_pool),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new() -> Self {
         let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
         Self {
             slabs: Vec::new(),
             page_size,
+            slab_pool: None,
             rwx_allowed: true,
         }
     }
 
-    fn emit(&mut self, obj: &CompiledObj) -> Result<usize, JitCompileError> {
+    fn ensure_slab(&mut self, need: usize) -> Result<Option<(usize, bool)>, JitCompileError> {
+        let need_new_slab = match self.slabs.last() {
+            Some(s) => ((s.cursor + 15) & !15) + need > s.mem.size,
+            None => true,
+        };
+        if !need_new_slab {
+            return Ok(Some((self.slabs.len() - 1, false)));
+        }
+        if let Some(pool) = &self.slab_pool {
+            match pool.acquire(need)? {
+                Some(mem) => {
+                    self.slabs.push(LazySlab {
+                        mem,
+                        cursor: 0,
+                        recyclable: true,
+                    });
+                    return Ok(Some((self.slabs.len() - 1, true)));
+                }
+                None => {
+                    self.rwx_allowed = false;
+                    return Ok(None);
+                }
+            }
+        }
+        let raw_size = STANDARD_SLAB_BYTES.max(need);
+        let alloc_size = ((raw_size + self.page_size - 1) / self.page_size) * self.page_size;
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+
+        if base == libc::MAP_FAILED {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                self.rwx_allowed = false;
+                return Ok(None);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            return Err(JitCompileError::new("mmap MAP_JIT failed for lazy pool"));
+        }
+        self.slabs.push(LazySlab {
+            mem: JitMemory {
+                base: base as *mut u8,
+                size: alloc_size,
+            },
+            cursor: 0,
+            recyclable: false,
+        });
+        Ok(Some((self.slabs.len() - 1, false)))
+    }
+
+    pub(crate) fn emit_bytes(&mut self, bytes: &[u8]) -> Result<usize, JitCompileError> {
+        let code_len = bytes.len().max(4);
+        let need = (code_len + 15) & !15;
+
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        if !self.rwx_allowed {
+            return self.emit_isolated_bytes(bytes);
+        }
+
+        let Some((slab_idx, _)) = self.ensure_slab(need)? else {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            return self.emit_isolated_bytes(bytes);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            unreachable!();
+        };
+
+        let slab = &mut self.slabs[slab_idx];
+        let fn_offset = (slab.cursor + 15) & !15;
+        let base_u8 = slab.mem.base;
+        let base_addr = base_u8 as usize;
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        unsafe {
+            pthread_jit_write_protect_np(0);
+        }
+
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), base_u8.add(fn_offset), bytes.len());
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        unsafe {
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(base_u8.add(fn_offset) as *mut libc::c_void, code_len);
+        }
+
+        slab.cursor = fn_offset + need;
+        Ok(base_addr + fn_offset)
+    }
+
+    pub(crate) fn emit(&mut self, obj: &CompiledObj) -> Result<usize, JitCompileError> {
         let code_len = obj.code.len().max(4);
         let need = (code_len + 15) & !15;
 
@@ -350,57 +574,14 @@ impl LazyCodePool {
             return self.emit_isolated_page(obj);
         }
 
-        let need_new_slab = match self.slabs.last() {
-            Some(s) => ((s.cursor + 15) & !15) + need > s.mem.size,
-            None => true,
-        };
-        if need_new_slab {
-            let raw_size = (512 * 1024).max(need);
-            let alloc_size = ((raw_size + self.page_size - 1) / self.page_size) * self.page_size;
-
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let base = unsafe {
-                libc::mmap(
-                    ptr::null_mut(),
-                    alloc_size,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
-
+        let Some((slab_idx, _)) = self.ensure_slab(need)? else {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            let base = unsafe {
-                libc::mmap(
-                    ptr::null_mut(),
-                    alloc_size,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
+            return self.emit_isolated_page(obj);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            unreachable!();
+        };
 
-            if base == libc::MAP_FAILED {
-                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                {
-                    self.rwx_allowed = false;
-                    return self.emit_isolated_page(obj);
-                }
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                return Err(JitCompileError::new("mmap MAP_JIT failed for lazy pool"));
-            }
-            self.slabs.push(LazySlab {
-                mem: JitMemory {
-                    base: base as *mut u8,
-                    size: alloc_size,
-                },
-                cursor: 0,
-            });
-        }
-
-        let slab = self.slabs.last_mut().unwrap();
+        let slab = &mut self.slabs[slab_idx];
         let fn_offset = (slab.cursor + 15) & !15;
         let base_u8 = slab.mem.base;
         let base_addr = base_u8 as usize;
@@ -430,6 +611,43 @@ impl LazyCodePool {
         write_res?;
         slab.cursor = fn_offset + need;
         Ok(base_addr + fn_offset)
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn emit_isolated_bytes(&mut self, bytes: &[u8]) -> Result<usize, JitCompileError> {
+        let code_len = bytes.len().max(4);
+        let alloc_size = ((code_len + self.page_size - 1) / self.page_size) * self.page_size;
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                alloc_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(JitCompileError::new("mmap failed for baseline isolated page"));
+        }
+        let base_u8 = base as *mut u8;
+        let mem = JitMemory {
+            base: base_u8,
+            size: alloc_size,
+        };
+        let base_addr = base_u8 as usize;
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), base_u8, bytes.len());
+            if libc::mprotect(base, alloc_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                return Err(JitCompileError::new("mprotect RX failed in baseline JIT"));
+            }
+        }
+        self.slabs.push(LazySlab {
+            mem,
+            cursor: alloc_size,
+            recyclable: false,
+        });
+        Ok(base_addr)
     }
 
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -471,6 +689,7 @@ impl LazyCodePool {
         self.slabs.push(LazySlab {
             mem,
             cursor: alloc_size,
+            recyclable: false,
         });
         Ok(base_addr)
     }
@@ -573,7 +792,7 @@ fn discharge_jit_val(
     })
 }
 
-fn discharge_jit_ast(
+pub(crate) fn discharge_jit_ast(
     ctx: &RuntimeCtx,
     term: &Term,
     depth: usize,
@@ -646,9 +865,60 @@ fn discharge_jit_ast(
     }
 }
 
+struct LazySharedTramps {
+    _pool: LazyCodePool,
+    clo_tramp_addr: usize,
+    del_tramp_addr: usize,
+    c_entry_thunk_addr: usize,
+}
+
+impl LazySharedTramps {
+    fn new(isa: &dyn TargetIsa, slab_pool: Arc<SlabPool>) -> Result<Self, JitCompileError> {
+        let mut pool = LazyCodePool::new_with_pool(slab_pool);
+        let mut clif_ctx = Context::new();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut ctrl_plane = ControlPlane::default();
+
+        let clo_obj = compile_lazy_dispatch_trampoline(
+            true,
+            isa,
+            &mut clif_ctx,
+            &mut fb_ctx,
+            &mut ctrl_plane,
+        )?;
+        let del_obj = compile_lazy_dispatch_trampoline(
+            false,
+            isa,
+            &mut clif_ctx,
+            &mut fb_ctx,
+            &mut ctrl_plane,
+        )?;
+        let entry_obj = compile_lazy_c_entry_trampoline(
+            isa,
+            &mut clif_ctx,
+            &mut fb_ctx,
+            &mut ctrl_plane,
+        )?;
+
+        let clo_tramp_addr = pool.emit(&clo_obj)?;
+        let del_tramp_addr = pool.emit(&del_obj)?;
+        let c_entry_thunk_addr = pool.emit(&entry_obj)?;
+
+        Ok(Self {
+            _pool: pool,
+            clo_tramp_addr,
+            del_tramp_addr,
+            c_entry_thunk_addr,
+        })
+    }
+}
+
 pub struct JitEngine {
     isa_none: Arc<dyn TargetIsa>,
     isa_speed: Arc<dyn TargetIsa>,
+    slab_pool: Arc<SlabPool>,
+    baseline_stubs: Arc<BaselineStubs>,
+    lazy_tramps: Arc<LazySharedTramps>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -667,6 +937,7 @@ struct LazyCompiler {
     config: JitConfig,
     code_table_ptr: usize,
     inner_ptr: usize,
+    clif_ctx: Context,
     fb_ctx: FunctionBuilderContext,
     ctrl_plane: ControlPlane,
     pool: LazyCodePool,
@@ -692,6 +963,8 @@ unsafe impl Sync for LazyInner {}
 pub struct LazyCompiledProgram {
     inner: Box<LazyInner>,
     entry_addr: usize,
+    c_entry_thunk_addr: usize,
+    _lazy_tramps: Arc<LazySharedTramps>,
     init_codegen: Duration,
     init_link: Duration,
     total_funcs: usize,
@@ -715,9 +988,10 @@ impl LazyCompiledProgram {
 
     pub fn execute_in_ctx(&self, ctx: &mut RuntimeCtx, budget: ExBudget) -> EvalResult {
         ctx.reset(budget, self.inner.track_budget);
-        let entry_fn: extern "C" fn(*mut RuntimeCtx, *const Val) -> Val =
-            unsafe { std::mem::transmute(self.entry_addr) };
-        let val = entry_fn(ctx as *mut RuntimeCtx, ptr::null());
+        ctx.lazy_inner = (&*self.inner as *const LazyInner) as usize;
+        let thunk: extern "C" fn(*mut RuntimeCtx, *const Val, usize) -> Val =
+            unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
+        let val = thunk(ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
         let result = ctx.val_to_output(val);
         let budget_spent = if self.inner.track_budget {
             ctx.spent()
@@ -733,9 +1007,10 @@ impl LazyCompiledProgram {
 
     pub fn execute_term(&self, budget: ExBudget) -> Result<Term, EvalError> {
         let mut ctx = self.new_ctx(budget);
-        let entry_fn: extern "C" fn(*mut RuntimeCtx, *const Val) -> Val =
-            unsafe { std::mem::transmute(self.entry_addr) };
-        let val = entry_fn(&mut ctx as *mut RuntimeCtx, ptr::null());
+        ctx.lazy_inner = (&*self.inner as *const LazyInner) as usize;
+        let thunk: extern "C" fn(*mut RuntimeCtx, *const Val, usize) -> Val =
+            unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
+        let val = thunk(&mut ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
         discharge_jit_val(&ctx, val, &self.inner.readback_table)
     }
 
@@ -766,6 +1041,7 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
     let lazy_ctx = Some((comp.code_table_ptr, comp.inner_ptr));
     let func_ir = &ir_arc.functions[idx];
     let LazyCompiler {
+        ref mut clif_ctx,
         ref mut fb_ctx,
         ref mut ctrl_plane,
         ref mut pool,
@@ -774,6 +1050,7 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
     let obj = compile_ir_func(
         func_ir,
         &*isa_arc,
+        clif_ctx,
         fb_ctx,
         ctrl_plane,
         track_budget,
@@ -792,11 +1069,97 @@ unsafe extern "C" fn rt_lazy_compile(inner_ptr: usize, func_id: u64) -> usize {
     addr
 }
 
+pub struct TieredProgram {
+    ast_for_promotion: FlatAst,
+    baseline: BaselineCompiledProgram,
+    isa: Arc<dyn TargetIsa>,
+    slab_pool: Arc<SlabPool>,
+    lazy_tramps: Arc<LazySharedTramps>,
+    config: JitConfig,
+    promote_after: u32,
+    calls: AtomicU32,
+    tier2: OnceLock<Arc<LazyCompiledProgram>>,
+}
+
+impl TieredProgram {
+    fn maybe_tier2(&self) -> Option<&Arc<LazyCompiledProgram>> {
+        if let Some(t2) = self.tier2.get() {
+            return Some(t2);
+        }
+        let prev = self.calls.fetch_add(1, Ordering::Relaxed);
+        if prev >= self.promote_after {
+            let t2 = self.tier2.get_or_init(|| {
+                let prog = Program {
+                    version: self.ast_for_promotion.version,
+                    term: self.ast_for_promotion.to_term(0),
+                };
+                let ir = lower_program(&prog).expect("tier2 lower failed");
+                let lazy = compile_lazy_with_isa(
+                    ir,
+                    self.config,
+                    self.isa.clone(),
+                    self.slab_pool.clone(),
+                    self.lazy_tramps.clone(),
+                )
+                .expect("tier2 compile failed");
+                Arc::new(lazy)
+            });
+            Some(t2)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_promoted(&self) -> bool {
+        self.tier2.get().is_some()
+    }
+
+    pub fn baseline_stats(&self) -> BaselineStats {
+        self.baseline.stats()
+    }
+
+    pub fn new_ctx(&self, budget: ExBudget) -> RuntimeCtx {
+        self.baseline.new_ctx(budget)
+    }
+
+    pub fn execute(&self, budget: ExBudget) -> EvalResult {
+        self.execute_with_stats(budget).0
+    }
+
+    pub fn execute_with_stats(&self, budget: ExBudget) -> (EvalResult, usize) {
+        if let Some(t2) = self.maybe_tier2() {
+            t2.execute_with_stats(budget)
+        } else {
+            self.baseline.execute_with_stats(budget)
+        }
+    }
+
+    pub fn execute_in_ctx(&self, ctx: &mut RuntimeCtx, budget: ExBudget) -> EvalResult {
+        if let Some(t2) = self.maybe_tier2() {
+            t2.execute_in_ctx(ctx, budget)
+        } else {
+            self.baseline.execute_in_ctx(ctx, budget)
+        }
+    }
+
+    pub fn execute_term(&self, budget: ExBudget) -> Result<Term, EvalError> {
+        self.baseline.execute_term(budget)
+    }
+}
+
 impl JitEngine {
     pub fn new() -> Result<Self, JitCompileError> {
+        let isa_none = build_isa("none")?;
+        let isa_speed = build_isa("speed")?;
+        let slab_pool = Arc::new(SlabPool::new());
+        let baseline_stubs = Arc::new(BaselineStubs::new()?);
+        let lazy_tramps = Arc::new(LazySharedTramps::new(&*isa_none, slab_pool.clone())?);
         Ok(Self {
-            isa_none: build_isa("none")?,
-            isa_speed: build_isa("speed")?,
+            isa_none,
+            isa_speed,
+            slab_pool,
+            baseline_stubs,
+            lazy_tramps,
         })
     }
 
@@ -821,7 +1184,51 @@ impl JitEngine {
             OptLevel::None => self.isa_none.clone(),
             OptLevel::Speed => self.isa_speed.clone(),
         };
-        compile_lazy_with_isa(ir, config, isa)
+        compile_lazy_with_isa(
+            ir,
+            config,
+            isa,
+            self.slab_pool.clone(),
+            self.lazy_tramps.clone(),
+        )
+    }
+
+    pub fn compile_baseline(
+        &self,
+        ast: FlatAst,
+        config: JitConfig,
+    ) -> Result<BaselineCompiledProgram, JitCompileError> {
+        compile_baseline_with_pools(
+            ast,
+            config,
+            self.slab_pool.clone(),
+            self.baseline_stubs.clone(),
+        )
+    }
+
+    pub fn compile_tiered(
+        &self,
+        ast: FlatAst,
+        config: JitConfig,
+        promote_after: u32,
+    ) -> Result<TieredProgram, JitCompileError> {
+        let ast_clone = ast.clone();
+        let baseline = self.compile_baseline(ast, config)?;
+        let isa: Arc<dyn TargetIsa> = match config.opt_level {
+            OptLevel::None => self.isa_none.clone(),
+            OptLevel::Speed => self.isa_speed.clone(),
+        };
+        Ok(TieredProgram {
+            ast_for_promotion: ast_clone,
+            baseline,
+            isa,
+            slab_pool: self.slab_pool.clone(),
+            lazy_tramps: self.lazy_tramps.clone(),
+            config,
+            promote_after,
+            calls: AtomicU32::new(0),
+            tier2: OnceLock::new(),
+        })
     }
 }
 
@@ -829,6 +1236,10 @@ fn build_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, JitCompileError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", opt_level)
+        .map_err(|e| JitCompileError::new(e.to_string()))?;
+    #[cfg(not(debug_assertions))]
+    flag_builder
+        .set("enable_verifier", "false")
         .map_err(|e| JitCompileError::new(e.to_string()))?;
     flag_builder
         .set("use_colocated_libcalls", "false")
@@ -862,6 +1273,7 @@ fn compile_with_isa(
     isa: &dyn TargetIsa,
 ) -> Result<CompiledProgram, JitCompileError> {
     let t_cg = Instant::now();
+    let mut clif_ctx = Context::new();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut ctrl_plane = ControlPlane::default();
     let mut objs = Vec::with_capacity(ir.functions.len() + 1);
@@ -875,6 +1287,7 @@ fn compile_with_isa(
         let obj = compile_ir_func(
             func_ir,
             isa,
+            &mut clif_ctx,
             &mut fb_ctx,
             &mut ctrl_plane,
             config.track_budget,
@@ -888,6 +1301,7 @@ fn compile_with_isa(
     let trampoline = compile_trampoline(
         ir.entry,
         isa,
+        &mut clif_ctx,
         &mut fb_ctx,
         &mut ctrl_plane,
         clif_dump.as_mut(),
@@ -932,6 +1346,8 @@ fn compile_lazy_with_isa(
     ir: IrModule,
     config: JitConfig,
     isa: Arc<dyn TargetIsa>,
+    slab_pool: Arc<SlabPool>,
+    lazy_tramps: Arc<LazySharedTramps>,
 ) -> Result<LazyCompiledProgram, JitCompileError> {
     let t_cg = Instant::now();
     let total_funcs = ir.functions.len();
@@ -965,9 +1381,10 @@ fn compile_lazy_with_isa(
             config,
             code_table_ptr,
             inner_ptr: 0,
+            clif_ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
             ctrl_plane: ControlPlane::default(),
-            pool: LazyCodePool::new(),
+            pool: LazyCodePool::new_with_pool(slab_pool),
             compiled_addrs: vec![0; total_funcs],
             compiled_count: 0,
             code_bytes: 0,
@@ -981,6 +1398,7 @@ fn compile_lazy_with_isa(
         comp.inner_ptr = inner_ptr;
         let LazyCompiler {
             ref ir,
+            ref mut clif_ctx,
             ref mut fb_ctx,
             ref mut ctrl_plane,
             ref mut pool,
@@ -990,11 +1408,10 @@ fn compile_lazy_with_isa(
             ..
         } = *comp;
 
-        let clo_tramp_obj = compile_lazy_dispatch_trampoline(inner_ptr, true, &*isa, fb_ctx, ctrl_plane)?;
-        let del_tramp_obj = compile_lazy_dispatch_trampoline(inner_ptr, false, &*isa, fb_ctx, ctrl_plane)?;
         let entry_obj = compile_ir_func(
             &ir.functions[entry_id as usize],
             &*isa,
+            clif_ctx,
             fb_ctx,
             ctrl_plane,
             config.track_budget,
@@ -1004,8 +1421,8 @@ fn compile_lazy_with_isa(
         let cg = t_cg.elapsed();
 
         let t_link = Instant::now();
-        let clo_tramp_addr = pool.emit(&clo_tramp_obj)?;
-        let del_tramp_addr = pool.emit(&del_tramp_obj)?;
+        let clo_tramp_addr = lazy_tramps.clo_tramp_addr;
+        let del_tramp_addr = lazy_tramps.del_tramp_addr;
         let entry_fn_addr = pool.emit(&entry_obj)?;
 
         for f in &ir.functions {
@@ -1019,18 +1436,16 @@ fn compile_lazy_with_isa(
         inner.code_table[entry_id as usize].store(entry_fn_addr, Ordering::Release);
         compiled_addrs[entry_id as usize] = entry_fn_addr;
         *compiled_count = 1;
-
-        let c_entry_obj = compile_lazy_c_entry_trampoline(entry_fn_addr, &*isa, fb_ctx, ctrl_plane)?;
-        let c_entry_addr = pool.emit(&c_entry_obj)?;
-        *code_bytes =
-            clo_tramp_obj.code.len() + del_tramp_obj.code.len() + entry_obj.code.len() + c_entry_obj.code.len();
+        *code_bytes = entry_obj.code.len();
         let lk = t_link.elapsed();
-        (cg, lk, c_entry_addr)
+        (cg, lk, entry_fn_addr)
     };
 
     Ok(LazyCompiledProgram {
         inner,
         entry_addr,
+        c_entry_thunk_addr: lazy_tramps.c_entry_thunk_addr,
+        _lazy_tramps: lazy_tramps,
         init_codegen,
         init_link,
         total_funcs,
@@ -1073,11 +1488,12 @@ fn make_c_sig(isa: &dyn TargetIsa, nparams: usize, has_ret: bool) -> Signature {
 fn compile_trampoline(
     entry_id: FuncId,
     isa: &dyn TargetIsa,
+    ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ctrl_plane: &mut ControlPlane,
     clif_dump: Option<&mut String>,
 ) -> Result<CompiledObj, JitCompileError> {
-    let mut ctx = Context::new();
+    ctx.clear();
     ctx.func.signature = make_c_sig(isa, 2, true);
     let entry_uref = ctx.func.declare_imported_user_function(UserExternalName {
         namespace: 0,
@@ -1129,13 +1545,13 @@ fn compile_trampoline(
 }
 
 fn compile_lazy_dispatch_trampoline(
-    inner_ptr: usize,
     is_closure: bool,
     isa: &dyn TargetIsa,
+    ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ctrl_plane: &mut ControlPlane,
 ) -> Result<CompiledObj, JitCompileError> {
-    let mut ctx = Context::new();
+    ctx.clear();
     ctx.func.signature = make_tail_sig(is_closure);
 
     let lazy_uref = ctx.func.declare_imported_user_function(UserExternalName {
@@ -1168,7 +1584,7 @@ fn compile_lazy_dispatch_trampoline(
         let flags = MemFlags::trusted();
         let meta = b.ins().load(types::I64, flags, env_p, -8);
         let func_id = b.ins().ushr_imm(meta, 32);
-        let inner_v = b.ins().iconst(types::I64, inner_ptr as i64);
+        let inner_v = b.ins().load(types::I64, flags, ctx_p, CTX_OFF_LAZY_INNER);
         let call = b.ins().call(lazy_ref, &[inner_v, func_id]);
         let real_fn = b.inst_results(call)[0];
         b.ins().store(flags, real_fn, env_p, -16);
@@ -1207,13 +1623,13 @@ fn compile_lazy_dispatch_trampoline(
 }
 
 fn compile_lazy_c_entry_trampoline(
-    entry_fn_addr: usize,
     isa: &dyn TargetIsa,
+    ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ctrl_plane: &mut ControlPlane,
 ) -> Result<CompiledObj, JitCompileError> {
-    let mut ctx = Context::new();
-    ctx.func.signature = make_c_sig(isa, 2, true);
+    ctx.clear();
+    ctx.func.signature = make_c_sig(isa, 3, true);
     let entry_sig = ctx.func.import_signature(make_tail_sig(false));
 
     {
@@ -1224,8 +1640,8 @@ fn compile_lazy_c_entry_trampoline(
         b.seal_block(block);
         let ctx_p = b.block_params(block)[0];
         let env_p = b.block_params(block)[1];
-        let addr_v = b.ins().iconst(types::I64, entry_fn_addr as i64);
-        let call = b.ins().call_indirect(entry_sig, addr_v, &[ctx_p, env_p]);
+        let fn_addr = b.block_params(block)[2];
+        let call = b.ins().call_indirect(entry_sig, fn_addr, &[ctx_p, env_p]);
         let res = b.inst_results(call)[0];
         b.ins().return_(&[res]);
         b.finalize();
@@ -1244,13 +1660,14 @@ fn compile_lazy_c_entry_trampoline(
 fn compile_ir_func(
     ir_func: &IrFunc,
     isa: &dyn TargetIsa,
+    ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ctrl_plane: &mut ControlPlane,
     track_budget: bool,
     lazy_ctx: Option<(usize, usize)>,
     clif_dump: Option<&mut String>,
 ) -> Result<CompiledObj, JitCompileError> {
-    let mut ctx = Context::new();
+    ctx.clear();
     match ir_func.kind {
         FuncKind::Loop(arity) => {
             ctx.func.signature = make_loop_sig(arity);
@@ -2526,6 +2943,47 @@ impl<'a> FnCompiler<'a> {
                     _ => unreachable!(),
                 };
                 self.b.ins().brif(ovf, slow_blk, &[], merge_blk, &[BlockArg::Value(val)]);
+
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::QuotientInteger | Builtin::RemainderInteger => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let b_pos = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, b, 0);
+                let fast_ok = self.b.ins().band(is_fix, b_pos);
+
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a_raw = self.b.ins().sshr_imm(a, 1);
+                let b_raw = self.b.ins().sshr_imm(b, 1);
+                let raw_res = match b_kind {
+                    Builtin::QuotientInteger => self.b.ins().sdiv(a_raw, b_raw),
+                    Builtin::RemainderInteger => self.b.ins().srem(a_raw, b_raw),
+                    _ => unreachable!(),
+                };
+                let encoded = self.b.ins().ishl_imm(raw_res, 1);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
 
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);

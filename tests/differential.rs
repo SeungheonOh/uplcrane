@@ -1,6 +1,6 @@
 use uplcane::{
-    Constant, EvalError, ExBudget, JitConfig, JitEngine, OptLevel, OutputValue, compile_jit,
-    decode_program, encode_program, lower_program, parse_program,
+    Constant, EvalError, ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, OutputValue,
+    compile_jit, decode_flat_ast, decode_program, encode_program, lower_program, parse_program,
 };
 
 fn assert_parity(src: &str) -> OutputValue {
@@ -9,7 +9,33 @@ fn assert_parity(src: &str) -> OutputValue {
 
 fn assert_parity_with_budget(src: &str, budget: ExBudget) -> OutputValue {
     let prog = parse_program(src).expect("parse UPLC");
+    let fast_ast = FlatAst::from_program(&prog);
     let ir = lower_program(&prog).expect("lower CCIR");
+    let engine = JitEngine::new().unwrap();
+
+    let baseline_b = engine
+        .compile_baseline(
+            fast_ast.clone(),
+            JitConfig {
+                track_budget: true,
+                capture_clif: false,
+                opt_level: OptLevel::None,
+            },
+        )
+        .expect("compile baseline JIT (budgeted)");
+    let base_b_res = baseline_b.execute(budget);
+
+    let baseline_f = engine
+        .compile_baseline(
+            fast_ast,
+            JitConfig {
+                track_budget: false,
+                capture_clif: false,
+                opt_level: OptLevel::None,
+            },
+        )
+        .expect("compile baseline JIT (fast)");
+    let base_f_res = baseline_f.execute(ExBudget::unlimited());
 
     let jit_speed = compile_jit(
         &ir,
@@ -44,7 +70,6 @@ fn assert_parity_with_budget(src: &str, budget: ExBudget) -> OutputValue {
     .expect("compile fast JIT");
     let jit_f_res = jit_fast.execute(ExBudget::unlimited());
 
-    let engine = JitEngine::new().unwrap();
     let lazy_speed = engine
         .compile_lazy(
             ir,
@@ -57,12 +82,20 @@ fn assert_parity_with_budget(src: &str, budget: ExBudget) -> OutputValue {
         .expect("compile lazy JIT");
     let lazy_res = lazy_speed.execute(budget);
 
+    assert_eq!(jit_b_res.value, base_b_res.value, "Cranelift vs Baseline(budget) mismatch for:\n{src}");
+    assert_eq!(jit_b_res.value, base_f_res.value, "Cranelift vs Baseline(fast) mismatch for:\n{src}");
     assert_eq!(jit_b_res.value, jit_n_res.value, "JIT(speed) vs JIT(none) mismatch for:\n{src}");
     assert_eq!(jit_b_res.value, lazy_res.value, "JIT vs Lazy JIT mismatch for:\n{src}");
     assert_eq!(jit_b_res.value, jit_f_res.value, "JIT-Budget vs JIT-Fast mismatch for:\n{src}");
+    assert_eq!(jit_b_res.logs, base_b_res.logs, "Logs mismatch (baseline budget) for:\n{src}");
+    assert_eq!(jit_b_res.logs, base_f_res.logs, "Logs mismatch (baseline fast) for:\n{src}");
     assert_eq!(jit_b_res.logs, jit_n_res.logs, "Logs mismatch (opt=none) for:\n{src}");
     assert_eq!(jit_b_res.logs, lazy_res.logs, "Logs mismatch (lazy JIT) for:\n{src}");
     assert_eq!(jit_b_res.logs, jit_f_res.logs, "Logs mismatch (fast) for:\n{src}");
+    assert_eq!(
+        jit_b_res.budget_spent, base_b_res.budget_spent,
+        "Budget mismatch (Cranelift vs Baseline JIT) for:\n{src}"
+    );
     assert_eq!(
         jit_b_res.budget_spent, lazy_res.budget_spent,
         "Budget mismatch (JIT vs Lazy JIT) for:\n{src}"
@@ -78,7 +111,21 @@ fn assert_parity_with_budget(src: &str, budget: ExBudget) -> OutputValue {
 fn assert_parity_err(src: &str) {
     let prog = parse_program(src).expect("parse UPLC");
     let budget = ExBudget::default_budget();
+    let fast_ast = FlatAst::from_program(&prog);
     let ir = lower_program(&prog).expect("lower CCIR");
+    let engine = JitEngine::new().unwrap();
+
+    let base_b = engine
+        .compile_baseline(
+            fast_ast,
+            JitConfig {
+                track_budget: true,
+                capture_clif: false,
+                opt_level: OptLevel::None,
+            },
+        )
+        .unwrap()
+        .execute(budget);
 
     let jit_b = compile_jit(
         &ir,
@@ -113,7 +160,6 @@ fn assert_parity_err(src: &str) {
     .unwrap()
     .execute(ExBudget::unlimited());
 
-    let engine = JitEngine::new().unwrap();
     let lazy_b = engine
         .compile_lazy(
             ir,
@@ -127,12 +173,15 @@ fn assert_parity_err(src: &str) {
         .execute(budget);
 
     assert!(jit_b.value.is_err(), "expected Err for:\n{src}");
+    assert_eq!(jit_b.value, base_b.value);
     assert_eq!(jit_b.value, jit_n.value);
     assert_eq!(jit_b.value, lazy_b.value);
     assert_eq!(jit_b.value, jit_f.value);
+    assert_eq!(jit_b.logs, base_b.logs);
     assert_eq!(jit_b.logs, jit_n.logs);
     assert_eq!(jit_b.logs, lazy_b.logs);
     assert_eq!(jit_b.logs, jit_f.logs);
+    assert_eq!(jit_b.budget_spent, base_b.budget_spent);
     assert_eq!(jit_b.budget_spent, jit_n.budget_spent);
     assert_eq!(jit_b.budget_spent, lazy_b.budget_spent);
 }
@@ -594,10 +643,161 @@ fn test_flat_roundtrip_jit() {
             .compile_lazy(ir, JitConfig::default())
             .unwrap()
             .execute(budget);
+        let flat_ast = decode_flat_ast(&bytes).unwrap();
+        let base_res = engine
+            .compile_baseline(flat_ast, JitConfig::default())
+            .unwrap()
+            .execute(budget);
 
         assert_eq!(jit_res.value, orig_res.value, "flat roundtrip value mismatch for {src}");
         assert_eq!(jit_res.budget_spent, orig_res.budget_spent, "flat roundtrip budget mismatch for {src}");
         assert_eq!(lazy_res.value, orig_res.value, "flat roundtrip lazy value mismatch for {src}");
         assert_eq!(lazy_res.budget_spent, orig_res.budget_spent, "flat roundtrip lazy budget mismatch for {src}");
+        assert_eq!(base_res.value, orig_res.value, "flat roundtrip baseline value mismatch for {src}");
+        assert_eq!(base_res.budget_spent, orig_res.budget_spent, "flat roundtrip baseline budget mismatch for {src}");
     }
+}
+
+#[test]
+fn test_tiered_promotion() {
+    let src = "(program 1.0.0
+        [(lam z
+            [[z (lam self (lam n
+                (force [(force (builtin ifThenElse))
+                    [(builtin lessThanEqualsInteger) n (con integer 1)]
+                    (delay n)
+                    (delay [(builtin addInteger)
+                            [self [(builtin subtractInteger) n (con integer 1)]]
+                            [self [(builtin subtractInteger) n (con integer 2)]]])])))]
+             (con integer 12)])
+         (lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])])";
+    let prog = parse_program(src).unwrap();
+    let fast_ast = FlatAst::from_program(&prog);
+    let engine = JitEngine::new().unwrap();
+    let tiered = engine
+        .compile_tiered(fast_ast, JitConfig::default(), 2)
+        .unwrap();
+    let budget = ExBudget::default_budget();
+    let mut ctx = tiered.new_ctx(budget);
+
+    assert!(!tiered.is_promoted());
+    let r0 = tiered.execute_in_ctx(&mut ctx, budget);
+    assert!(!tiered.is_promoted());
+    let r1 = tiered.execute_in_ctx(&mut ctx, budget);
+    assert!(!tiered.is_promoted());
+    let r2 = tiered.execute_in_ctx(&mut ctx, budget);
+    assert!(tiered.is_promoted());
+    let r3 = tiered.execute_in_ctx(&mut ctx, budget);
+
+    assert_eq!(r0.value, Ok(OutputValue::Constant(Constant::Integer(144.into()))));
+    assert_eq!(r0, r1);
+    assert_eq!(r0, r2);
+    assert_eq!(r0, r3);
+}
+
+#[test]
+fn test_gameboy_selftest_rom() {
+    use uplcane::gameboy::{GameBoyRunResult, build_gameboy_uplc, build_selftest_rom};
+
+    let rom = build_selftest_rom();
+    let uplc = build_gameboy_uplc(&rom, 2, 0, false);
+    let prog = uplc.to_program();
+    // Ensure emitted text parses cleanly too
+    let parsed = parse_program(&uplc.to_uplc_text()).expect("parse generated UPLC");
+    let engine = JitEngine::new().unwrap();
+    let budget = ExBudget::unlimited();
+
+    let base_res = engine
+        .compile_baseline(
+            FlatAst::from_program(&prog),
+            JitConfig {
+                track_budget: false,
+                capture_clif: false,
+                opt_level: OptLevel::None,
+            },
+        )
+        .unwrap()
+        .execute(budget);
+
+    let ir = lower_program(&parsed).unwrap();
+    let jit_res = engine
+        .compile(
+            &ir,
+            JitConfig {
+                track_budget: false,
+                capture_clif: false,
+                opt_level: OptLevel::Speed,
+            },
+        )
+        .unwrap()
+        .execute(budget);
+
+    let gb_base = GameBoyRunResult::decode(&base_res).expect("decode baseline gb");
+    let gb_jit = GameBoyRunResult::decode(&jit_res).expect("decode jit gb");
+    assert_eq!(
+        gb_jit.serial,
+        b"PASS",
+        "selftest failed with serial {:?}",
+        String::from_utf8_lossy(&gb_jit.serial)
+    );
+    assert_eq!(gb_base, gb_jit);
+}
+
+#[test]
+fn test_gameboy_demo_renders_and_animates() {
+    use uplcane::gameboy::{
+        GB_FRAMEBUFFER_BYTES, GameBoyRunResult, build_demo_rom, build_gameboy_uplc, fb_shade,
+    };
+
+    let rom = build_demo_rom();
+    let engine = JitEngine::new().unwrap();
+    let budget = ExBudget::unlimited();
+
+    let run_frames = |frames: u32| -> (GameBoyRunResult, GameBoyRunResult) {
+        let prog = build_gameboy_uplc(&rom, frames, 0, true).to_program();
+        let base_res = engine
+            .compile_baseline(
+                FlatAst::from_program(&prog),
+                JitConfig {
+                    track_budget: false,
+                    capture_clif: false,
+                    opt_level: OptLevel::None,
+                },
+            )
+            .unwrap()
+            .execute(budget);
+        let ir = lower_program(&prog).unwrap();
+        let jit_res = engine
+            .compile(
+                &ir,
+                JitConfig {
+                    track_budget: false,
+                    capture_clif: false,
+                    opt_level: OptLevel::Speed,
+                },
+            )
+            .unwrap()
+            .execute(budget);
+        (
+            GameBoyRunResult::decode(&base_res).unwrap(),
+            GameBoyRunResult::decode(&jit_res).unwrap(),
+        )
+    };
+
+    let (b2, j2) = run_frames(2);
+    assert_eq!(b2, j2);
+    assert_eq!(j2.serial, b"UPLC BOY");
+    assert_eq!(j2.framebuffer.len(), GB_FRAMEBUFFER_BYTES);
+
+    let mut shades = [false; 4];
+    for y in 0..144 {
+        for x in 0..160 {
+            shades[fb_shade(&j2.framebuffer, x, y) as usize] = true;
+        }
+    }
+    assert!(shades[0] && shades[3], "expected contrasting DMG shades, got {shades:?}");
+
+    let (_b15, j15) = run_frames(15);
+    assert_eq!(j15.framebuffer.len(), GB_FRAMEBUFFER_BYTES);
+    assert_ne!(j2.framebuffer, j15.framebuffer, "expected sprites/scroll to animate");
 }

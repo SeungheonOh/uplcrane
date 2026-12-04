@@ -1,5 +1,4 @@
 use num_traits::ToPrimitive;
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::ast::{Builtin, Constant, EvalError, Program, Term};
@@ -202,8 +201,8 @@ struct FuncScope {
     next_local: u32,
     captures: Vec<VarRef>,
     capture_abs_depths: Vec<usize>,
-    capture_by_abs_depth: HashMap<usize, u32>,
-    local_by_abs_depth: HashMap<usize, LocalId>,
+    capture_by_abs_depth: Vec<(usize, u32)>,
+    local_by_abs_depth: Vec<(usize, LocalId)>,
 }
 
 struct Lowerer {
@@ -212,9 +211,9 @@ struct Lowerer {
     binding_count: usize,
     constants: Vec<Constant>,
     keep_readback: bool,
-    comb_by_abs_depth: HashMap<usize, CombKind>,
-    active_loops_by_self: HashMap<usize, LoopScope>,
-    let_loops_by_abs_depth: HashMap<usize, LetLoopBinding>,
+    comb_by_abs_depth: Vec<(usize, CombKind)>,
+    active_loops_by_self: Vec<(usize, LoopScope)>,
+    let_loops_by_abs_depth: Vec<(usize, LetLoopBinding)>,
     in_tail: bool,
 }
 
@@ -226,9 +225,9 @@ impl Lowerer {
             binding_count: 0,
             constants: Vec::new(),
             keep_readback,
-            comb_by_abs_depth: HashMap::new(),
-            active_loops_by_self: HashMap::new(),
-            let_loops_by_abs_depth: HashMap::new(),
+            comb_by_abs_depth: Vec::new(),
+            active_loops_by_self: Vec::new(),
+            let_loops_by_abs_depth: Vec::new(),
             in_tail: false,
         }
     }
@@ -244,8 +243,8 @@ impl Lowerer {
             next_local: arity as u32,
             captures: Vec::new(),
             capture_abs_depths: Vec::new(),
-            capture_by_abs_depth: HashMap::new(),
-            local_by_abs_depth: HashMap::new(),
+            capture_by_abs_depth: Vec::new(),
+            local_by_abs_depth: Vec::new(),
         });
         id
     }
@@ -261,8 +260,8 @@ impl Lowerer {
             next_local: arity as u32,
             captures: Vec::new(),
             capture_abs_depths: Vec::new(),
-            capture_by_abs_depth: HashMap::new(),
-            local_by_abs_depth: HashMap::new(),
+            capture_by_abs_depth: Vec::new(),
+            local_by_abs_depth: Vec::new(),
         });
         id
     }
@@ -286,8 +285,8 @@ impl Lowerer {
             next_local,
             captures: Vec::new(),
             capture_abs_depths: Vec::new(),
-            capture_by_abs_depth: HashMap::new(),
-            local_by_abs_depth: HashMap::new(),
+            capture_by_abs_depth: Vec::new(),
+            local_by_abs_depth: Vec::new(),
         });
         id
     }
@@ -307,7 +306,7 @@ impl Lowerer {
         let base_binding_len = scope.base_binding_len;
         let capture_rel_indices = if self.keep_readback {
             let mut rels = vec![0usize; scope.captures.len()];
-            for (&abs_depth, &slot) in &scope.capture_by_abs_depth {
+            for &(abs_depth, slot) in &scope.capture_by_abs_depth {
                 rels[slot as usize] = base_binding_len - abs_depth;
             }
             rels
@@ -342,7 +341,7 @@ impl Lowerer {
         let top = self.func_stack.last_mut().unwrap();
         let local = top.next_local;
         top.next_local += 1;
-        top.local_by_abs_depth.insert(abs_depth, local);
+        top.local_by_abs_depth.push((abs_depth, local));
         local
     }
 
@@ -357,27 +356,42 @@ impl Lowerer {
         let abs_depth = self.binding_count;
         self.binding_count += 1;
         let top = self.func_stack.last_mut().unwrap();
-        top.local_by_abs_depth.insert(abs_depth, local);
+        top.local_by_abs_depth.push((abs_depth, local));
     }
 
     fn pop_binding(&mut self) {
         self.binding_count -= 1;
         let abs_depth = self.binding_count;
         let top = self.func_stack.last_mut().unwrap();
-        top.local_by_abs_depth.remove(&abs_depth);
-        self.comb_by_abs_depth.remove(&abs_depth);
-        self.let_loops_by_abs_depth.remove(&abs_depth);
+        if top.local_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
+            top.local_by_abs_depth.pop();
+        } else {
+            top.local_by_abs_depth.retain(|&(d, _)| d != abs_depth);
+        }
+        if self.comb_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
+            self.comb_by_abs_depth.pop();
+        }
+        if self.let_loops_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
+            self.let_loops_by_abs_depth.pop();
+        }
     }
 
     fn resolve_var_in_func(&mut self, func_idx: usize, abs_depth: usize) -> VarRef {
         if abs_depth >= self.func_stack[func_idx].base_binding_len {
-            if let Some(&local) = self.func_stack[func_idx].local_by_abs_depth.get(&abs_depth) {
+            if let Some(&(_, local)) = self.func_stack[func_idx]
+                .local_by_abs_depth
+                .iter()
+                .rev()
+                .find(|&&(d, _)| d == abs_depth)
+            {
                 return VarRef::Local(local);
             }
         }
-        if let Some(&slot) = self.func_stack[func_idx]
+        if let Some(&(_, slot)) = self.func_stack[func_idx]
             .capture_by_abs_depth
-            .get(&abs_depth)
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == abs_depth)
         {
             return VarRef::Env(slot);
         }
@@ -386,7 +400,7 @@ impl Lowerer {
         let slot = scope.captures.len() as u32;
         scope.captures.push(parent_ref);
         scope.capture_abs_depths.push(abs_depth);
-        scope.capture_by_abs_depth.insert(abs_depth, slot);
+        scope.capture_by_abs_depth.push((abs_depth, slot));
         VarRef::Env(slot)
     }
 
@@ -434,7 +448,12 @@ impl Lowerer {
             && v.index <= self.binding_count
         {
             let abs = self.binding_count - v.index;
-            return self.comb_by_abs_depth.get(&abs).copied();
+            return self
+                .comb_by_abs_depth
+                .iter()
+                .rev()
+                .find(|&&(d, _)| d == abs)
+                .map(|&(_, ck)| ck);
         }
         None
     }
@@ -503,19 +522,19 @@ impl Lowerer {
                 _ => unreachable!(),
             }
         }
-        self.active_loops_by_self.insert(
+        self.active_loops_by_self.push((
             self_abs_depth,
             LoopScope {
                 func_id: loop_id,
                 comb,
                 arity,
             },
-        );
+        ));
         let saved_tail = self.in_tail;
         self.in_tail = true;
         let ir_body_res = self.lower_term(loop_body);
         self.in_tail = saved_tail;
-        self.active_loops_by_self.remove(&self_abs_depth);
+        self.active_loops_by_self.pop();
         for _ in 0..arity {
             self.pop_binding();
         }
@@ -535,7 +554,7 @@ impl Lowerer {
                 if v.index >= 1 && v.index <= self.binding_count + extra_depth {
                     if v.index > extra_depth {
                         let abs = self.binding_count + extra_depth - v.index;
-                        return self.active_loops_by_self.contains_key(&abs);
+                        return self.active_loops_by_self.iter().any(|&(d, _)| d == abs);
                     }
                 }
                 false
@@ -747,7 +766,13 @@ impl Lowerer {
                     && head_var.index <= self.binding_count
                 {
                     let target_abs = self.binding_count - head_var.index;
-                    if let Some(lscope) = self.active_loops_by_self.get(&target_abs).cloned() {
+                    if let Some((_, lscope)) = self
+                        .active_loops_by_self
+                        .iter()
+                        .rev()
+                        .find(|&&(d, _)| d == target_abs)
+                        .cloned()
+                    {
                         let arg_offset = if lscope.comb.needs_self_arg() { 1 } else { 0 };
                         let self_arg_ok = if arg_offset == 1 {
                             args.first().is_some_and(|a0| {
@@ -793,7 +818,12 @@ impl Lowerer {
                         }
                     }
 
-                    if let Some(lbind) = self.let_loops_by_abs_depth.get(&target_abs).cloned()
+                    if let Some((_, lbind)) = self
+                        .let_loops_by_abs_depth
+                        .iter()
+                        .rev()
+                        .find(|&&(d, _)| d == target_abs)
+                        .cloned()
                         && args.len() >= lbind.arity
                     {
                         let mut call_args = Vec::with_capacity(lbind.arity);
@@ -925,10 +955,10 @@ impl Lowerer {
                         let local = self.push_local();
                         match pb {
                             PendingBinding::Comb(ck) => {
-                                self.comb_by_abs_depth.insert(abs_depth, ck);
+                                self.comb_by_abs_depth.push((abs_depth, ck));
                             }
                             PendingBinding::LetLoop(ll) => {
-                                self.let_loops_by_abs_depth.insert(abs_depth, ll);
+                                self.let_loops_by_abs_depth.push((abs_depth, ll));
                             }
                             PendingBinding::None => {}
                         }
@@ -1007,7 +1037,7 @@ impl Lowerer {
             let scope = self.func_stack.last().unwrap();
             let base = scope.base_binding_len;
             let mut rels = vec![0usize; scope.captures.len()];
-            for (&abs_depth, &slot) in &scope.capture_by_abs_depth {
+            for &(abs_depth, slot) in &scope.capture_by_abs_depth {
                 rels[slot as usize] = base - abs_depth;
             }
             rels

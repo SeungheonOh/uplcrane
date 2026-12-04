@@ -5,8 +5,12 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use uplcane::{
-    ExBudget, JitConfig, JitEngine, OptLevel, Program, alpha_eq_term, compile_jit, decode_program,
-    lower_program, lower_program_with_readback, parse_program,
+    ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, Program, alpha_eq_term, compile_jit,
+    decode_flat_ast, decode_program, lower_program, lower_program_with_readback, parse_program,
+};
+use uplcane::gameboy::{
+    GB_CPU_HZ, GameBoyRunResult, build_demo_rom, build_gameboy_uplc, build_selftest_rom,
+    render_ansi_dmg, write_png_dmg,
 };
 use uplcane::ir::FuncKind;
 
@@ -443,16 +447,19 @@ fn run_analyze() {
         link_speed: Duration,
         code_bytes: usize,
         lazy_code_bytes: usize,
+        base_compile: Duration,
         lazy_none_compile: Duration,
         lazy_speed_compile: Duration,
         lazy_compiled: usize,
         lazy_total: usize,
+        d_base_pool: Duration,
         d_jb_none: Duration,
         d_jb_fresh: Duration,
         d_jb_pool: Duration,
         d_lazy_pool: Duration,
         d_jf_pool: Duration,
         cpu_speed: i64,
+        cpu_base: i64,
         cpu_none: i64,
         cpu_lazy: i64,
         bytes_jit: usize,
@@ -462,6 +469,20 @@ fn run_analyze() {
 
     for case in &cases {
         let prog = parse_program(&case.source).unwrap();
+        let fast_ast = FlatAst::from_program(&prog);
+        let base_prog = engine
+            .compile_baseline(
+                fast_ast,
+                JitConfig {
+                    track_budget: true,
+                    capture_clif: false,
+                    opt_level: OptLevel::None,
+                },
+            )
+            .unwrap();
+        let r_base = base_prog.execute(unlimited);
+        let base_stats = base_prog.stats();
+        let base_compile = base_stats.init_compile + base_stats.lazy_compile;
 
         let t_low = Instant::now();
         let ir = lower_program(&prog).unwrap();
@@ -534,14 +555,20 @@ fn run_analyze() {
         let r_jbn = jit_none.execute(unlimited);
         let (r_jb, bytes_jit) = jit_speed.execute_with_stats(unlimited);
         let r_jf = jit_fast.execute(unlimited);
+        assert_eq!(r_jb.value, r_base.value);
         assert_eq!(r_jb.value, r_jbn.value);
         assert_eq!(r_jb.value, r_ln.value);
         assert_eq!(r_jb.value, r_ls.value);
         assert_eq!(r_jb.value, r_jf.value);
+        assert_eq!(r_jb.budget_spent, r_base.budget_spent);
         assert_eq!(r_jb.budget_spent, r_jbn.budget_spent);
         assert_eq!(r_jb.budget_spent, r_ln.budget_spent);
         assert_eq!(r_jb.budget_spent, r_ls.budget_spent);
 
+        let mut base_ctx = base_prog.new_ctx(unlimited);
+        let d_base_pool = measure_median(case.min_iters, window, || {
+            base_prog.execute_in_ctx(&mut base_ctx, unlimited)
+        });
         let d_jb_none = measure_median(case.min_iters, window, || jit_none.execute(unlimited));
         let d_jb_fresh = measure_median(case.min_iters, window, || jit_speed.execute(unlimited));
         let mut jit_ctx = jit_speed.new_ctx(unlimited);
@@ -567,34 +594,38 @@ fn run_analyze() {
             link_speed: jit_speed.timings.link,
             code_bytes: jit_speed.timings.code_bytes,
             lazy_code_bytes: ls_stats.code_bytes,
+            base_compile,
             lazy_none_compile: lower + ln_stats.init_codegen + ln_stats.init_link + ln_stats.lazy_compile,
             lazy_speed_compile: lower + ls_stats.init_codegen + ls_stats.init_link + ls_stats.lazy_compile,
             lazy_compiled: ls_stats.compiled_funcs,
             lazy_total: ls_stats.total_funcs,
+            d_base_pool,
             d_jb_none,
             d_jb_fresh,
             d_jb_pool,
             d_lazy_pool,
             d_jf_pool,
             cpu_speed: r_jb.budget_spent.cpu,
+            cpu_base: r_base.budget_spent.cpu,
             cpu_none: r_jbn.budget_spent.cpu,
             cpu_lazy: r_ls.budget_spent.cpu,
             bytes_jit,
         });
     }
 
-    println!("=== 1. Warm JIT Execution Timings (Opt-None vs Opt-Speed, Eager vs Lazy, Pooled) ===");
+    println!("=== 1. Warm JIT Execution Timings (Tier-1 Baseline vs Tier-2 Cranelift, Pooled) ===");
     println!(
-        "{:<19} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>11}",
-        "Benchmark", "Loops", "JIT-B(No)", "JIT-B Frsh", "JIT-B Pool", "Lazy-B Pol", "JIT-F Pool", "Fast/Budget"
+        "{:<19} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8}",
+        "Benchmark", "Loops", "Base-B Pol", "JIT-B(No)", "JIT-B Frsh", "JIT-B Pool", "Lazy-B Pol", "JIT-F Pool", "T2/T1"
     );
-    println!("{}", "-".repeat(107));
+    println!("{}", "-".repeat(120));
     for r in &rows {
-        let ratio = r.d_jb_pool.as_secs_f64() / r.d_jf_pool.as_secs_f64();
+        let ratio = r.d_base_pool.as_secs_f64() / r.d_jb_pool.as_secs_f64();
         println!(
-            "{:<19} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10.2}x",
+            "{:<19} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>7.2}x",
             r.name,
             r.loops,
+            fmt_dur(r.d_base_pool),
             fmt_dur(r.d_jb_none),
             fmt_dur(r.d_jb_fresh),
             fmt_dur(r.d_jb_pool),
@@ -604,18 +635,19 @@ fn run_analyze() {
         );
     }
 
-    println!("\n=== 2. Compile Breakdown (Lower + Eager vs Lazy JIT) ===");
+    println!("\n=== 2. Compile Breakdown (Tier-1 Baseline vs Tier-2 Eager & Lazy JIT) ===");
     println!(
-        "{:<19} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>13}",
-        "Benchmark", "Lower", "Eager(No)", "Eager(Sp)", "Lazy(No)", "Lazy(Sp)", "FuncsUsed", "CodeKB (E->L)"
+        "{:<19} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>13}",
+        "Benchmark", "BaseCmp", "Lower", "Eager(No)", "Eager(Sp)", "Lazy(No)", "Lazy(Sp)", "FuncsUsed", "CodeKB (E->L)"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(120));
     for r in &rows {
         let eager_none = r.lower + r.cg_none + r.link_none;
         let eager_speed = r.lower + r.cg_speed + r.link_speed;
         println!(
-            "{:<19} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>4}/{:<4} | {:>5.1} -> {:<4.1}",
+            "{:<19} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>4}/{:<4} | {:>5.1} -> {:<4.1}",
             r.name,
+            fmt_dur(r.base_compile),
             fmt_dur(r.lower),
             fmt_dur(eager_none),
             fmt_dur(eager_speed),
@@ -630,15 +662,16 @@ fn run_analyze() {
 
     println!("\n=== 3. Cross-JIT ExBudget Parity & Bump Arena Churn ===");
     println!(
-        "{:<19} | {:>14} | {:>10} | {:>10} | {:>12}",
-        "Benchmark", "JIT CPU", "LazyDelta", "NoneDelta", "JIT ArenaMem"
+        "{:<19} | {:>14} | {:>10} | {:>10} | {:>10} | {:>12}",
+        "Benchmark", "JIT CPU", "BaseDelta", "LazyDelta", "NoneDelta", "JIT ArenaMem"
     );
-    println!("{}", "-".repeat(77));
+    println!("{}", "-".repeat(90));
     for r in &rows {
         println!(
-            "{:<19} | {:>14} | {:>10} | {:>10} | {:>9.1} KB",
+            "{:<19} | {:>14} | {:>10} | {:>10} | {:>10} | {:>9.1} KB",
             r.name,
             r.cpu_speed,
+            r.cpu_base - r.cpu_speed,
             r.cpu_lazy - r.cpu_speed,
             r.cpu_none - r.cpu_speed,
             r.bytes_jit as f64 / 1024.0,
@@ -676,9 +709,40 @@ fn load_program(path: &str) -> Program {
     }
 }
 
+fn load_flat_ast(path: &str) -> FlatAst {
+    let bytes = fs::read(path).unwrap_or_else(|e| {
+        eprintln!("failed to read {path}: {e}");
+        process::exit(1);
+    });
+    if path.ends_with(".flat") {
+        decode_flat_ast(&bytes).unwrap_or_else(|e| {
+            eprintln!("failed to decode flat {path}: {e}");
+            process::exit(1);
+        })
+    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+        if text.trim_start().starts_with('(') {
+            let prog = parse_program(text).unwrap_or_else(|e| {
+                eprintln!("failed to parse UPLC {path}: {e}");
+                process::exit(1);
+            });
+            FlatAst::from_program(&prog)
+        } else {
+            decode_flat_ast(&bytes).unwrap_or_else(|e| {
+                eprintln!("failed to decode flat {path}: {e}");
+                process::exit(1);
+            })
+        }
+    } else {
+        decode_flat_ast(&bytes).unwrap_or_else(|e| {
+            eprintln!("failed to decode binary {path}: {e}");
+            process::exit(1);
+        })
+    }
+}
+
 fn run_eval(args: &[String]) {
     if args.is_empty() {
-        eprintln!("usage: uplcane eval <file> [--engine eager|lazy|fast|all] [--opt none|speed] [--unbudgeted]");
+        eprintln!("usage: uplcane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted]");
         process::exit(1);
     }
     let path = &args[0];
@@ -712,33 +776,116 @@ fn run_eval(args: &[String]) {
         i += 1;
     }
 
-    if !matches!(engine_mode, "eager" | "lazy" | "fast" | "all") {
-        eprintln!("unknown engine: {engine_mode} (expected eager|lazy|fast|all)");
+    if !matches!(
+        engine_mode,
+        "baseline" | "tiered" | "eager" | "lazy" | "fast" | "all"
+    ) {
+        eprintln!("unknown engine: {engine_mode} (expected baseline|tiered|eager|lazy|fast|all)");
         process::exit(1);
     }
 
-    let prog = load_program(path);
     let budget = if unbudgeted {
         ExBudget::unlimited()
     } else {
         ExBudget::default_budget()
     };
 
+    let jit = JitEngine::new().expect("init JitEngine");
+
+    if engine_mode == "baseline" || engine_mode == "all" {
+        let t_dec = Instant::now();
+        let fast_ast = load_flat_ast(path);
+        let dec_dur = t_dec.elapsed();
+        let t_init = Instant::now();
+        let compiled = jit
+            .compile_baseline(
+                fast_ast,
+                JitConfig {
+                    track_budget: !unbudgeted,
+                    capture_clif: false,
+                    opt_level: OptLevel::None,
+                },
+            )
+            .unwrap();
+        let init_dur = t_init.elapsed();
+        let t_run = Instant::now();
+        let res = compiled.execute(budget);
+        let total_run = t_run.elapsed();
+        let st = compiled.stats();
+        let comp_dur = init_dur + st.lazy_compile;
+        let run_dur = total_run.saturating_sub(st.lazy_compile);
+        println!(
+            "Baseline JIT (decode {}, compile {}, funcs {}/{}, run {}, budget {:?}): {:?}",
+            fmt_dur(dec_dur),
+            fmt_dur(comp_dur),
+            st.compiled_funcs,
+            st.total_nodes,
+            fmt_dur(run_dur),
+            res.budget_spent,
+            res.value
+        );
+        if !res.logs.is_empty() {
+            println!("  logs: {:?}", res.logs);
+        }
+    }
+
+    if engine_mode == "tiered" {
+        let t_dec = Instant::now();
+        let fast_ast = load_flat_ast(path);
+        let dec_dur = t_dec.elapsed();
+        let t_comp = Instant::now();
+        let compiled = jit
+            .compile_tiered(
+                fast_ast,
+                JitConfig {
+                    track_budget: !unbudgeted,
+                    capture_clif: false,
+                    opt_level,
+                },
+                4,
+            )
+            .unwrap();
+        let init_dur = t_comp.elapsed();
+        let t_run = Instant::now();
+        let res = compiled.execute(budget);
+        let run_dur = t_run.elapsed();
+        let st = compiled.baseline_stats();
+        println!(
+            "Tiered JIT (decode {}, init+lazy {}, run {}, promoted {}, budget {:?}): {:?}",
+            fmt_dur(dec_dur),
+            fmt_dur(init_dur + st.lazy_compile),
+            fmt_dur(run_dur),
+            compiled.is_promoted(),
+            res.budget_spent,
+            res.value
+        );
+        if !res.logs.is_empty() {
+            println!("  logs: {:?}", res.logs);
+        }
+        return;
+    }
+
+    if engine_mode == "baseline" {
+        return;
+    }
+
+    let prog = load_program(path);
     let t_low = Instant::now();
     let ir = lower_program(&prog).unwrap();
     let lower_dur = t_low.elapsed();
 
     if engine_mode == "eager" || engine_mode == "all" {
         let t_comp = Instant::now();
-        let compiled = compile_jit(
-            &ir,
-            JitConfig {
-                track_budget: !unbudgeted,
-                capture_clif: false,
-                opt_level,
-            },
-        )
-        .unwrap();
+        let compiled = jit
+            .compile(
+                &ir,
+                JitConfig {
+                    track_budget: !unbudgeted,
+                    capture_clif: false,
+                    opt_level,
+                },
+            )
+            .unwrap();
         let comp_dur = lower_dur + t_comp.elapsed();
         let t_run = Instant::now();
         let res = compiled.execute(budget);
@@ -756,7 +903,6 @@ fn run_eval(args: &[String]) {
     }
 
     if engine_mode == "lazy" || engine_mode == "all" {
-        let jit = JitEngine::new().expect("init JitEngine");
         let t_init = Instant::now();
         let compiled = jit
             .compile_lazy(
@@ -790,15 +936,16 @@ fn run_eval(args: &[String]) {
 
     if engine_mode == "fast" || engine_mode == "all" {
         let t_comp = Instant::now();
-        let compiled = compile_jit(
-            &ir,
-            JitConfig {
-                track_budget: false,
-                capture_clif: false,
-                opt_level,
-            },
-        )
-        .unwrap();
+        let compiled = jit
+            .compile(
+                &ir,
+                JitConfig {
+                    track_budget: false,
+                    capture_clif: false,
+                    opt_level,
+                },
+            )
+            .unwrap();
         let comp_dur = lower_dur + t_comp.elapsed();
         let t_run = Instant::now();
         let res = compiled.execute(ExBudget::unlimited());
@@ -903,6 +1050,12 @@ fn run_suite(args: &[String]) {
         name: String,
         family: &'static str,
         decode_ns: f64,
+        decode_ast_ns: f64,
+        base_cold_1shot_ns: f64,
+        base_compile_ns: f64,
+        base_warm_ns: f64,
+        base_funcs: usize,
+        base_code_bytes: usize,
         compile_none_ns: f64,
         compile_speed_ns: f64,
         lazy_none_compile_ns: f64,
@@ -943,6 +1096,48 @@ fn run_suite(args: &[String]) {
         };
 
         let d_decode = measure_median(15, window, || decode_program(&bytes));
+        let d_decode_ast = measure_median(15, window, || decode_flat_ast(&bytes));
+
+        let flat_ast = match decode_flat_ast(&bytes) {
+            Ok(fa) => fa,
+            Err(e) => {
+                eprintln!("FLATAST DECODE FAIL {name}: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+
+        let baseline_prog = engine
+            .compile_baseline(
+                flat_ast,
+                JitConfig {
+                    track_budget: true,
+                    capture_clif: false,
+                    opt_level: OptLevel::None,
+                },
+            )
+            .unwrap();
+        let r_base = baseline_prog.execute(unlimited);
+        let base_stats = baseline_prog.stats();
+        let base_compile = base_stats.init_compile + base_stats.lazy_compile;
+
+        let d_base_cold_1shot = measure_median(15, window, || {
+            let fa = decode_flat_ast(&bytes).unwrap();
+            let bp = engine
+                .compile_baseline(
+                    fa,
+                    JitConfig {
+                        track_budget: true,
+                        capture_clif: false,
+                        opt_level: OptLevel::None,
+                    },
+                )
+                .unwrap();
+            bp.execute(unlimited)
+        });
+        let mut base_ctx = baseline_prog.new_ctx(unlimited);
+        let d_base_warm =
+            measure_median(25, window, || baseline_prog.execute_in_ctx(&mut base_ctx, unlimited));
 
         let t_low = Instant::now();
         let ir = match lower_program(&prog) {
@@ -1021,26 +1216,28 @@ fn run_suite(args: &[String]) {
         let (r_jbs, jit_bytes) = jit_speed.execute_with_stats(unlimited);
         let r_jf = jit_fast.execute(unlimited);
 
-        if r_jbs.value != r_jbn.value
+        if r_jbs.value != r_base.value
+            || r_jbs.value != r_jbn.value
             || r_jbs.value != r_jf.value
             || r_jbs.value != r_ln.value
             || r_jbs.value != r_ls.value
             || r_jbs.value.is_err()
         {
             eprintln!(
-                "EVAL FAIL/MISMATCH {name}: jbs={:?} jbn={:?} jf={:?} ln={:?} ls={:?}",
-                r_jbs.value, r_jbn.value, r_jf.value, r_ln.value, r_ls.value
+                "EVAL FAIL/MISMATCH {name}: base={:?} jbs={:?} jbn={:?} jf={:?} ln={:?} ls={:?}",
+                r_base.value, r_jbs.value, r_jbn.value, r_jf.value, r_ln.value, r_ls.value
             );
             failed += 1;
             continue;
         }
-        if r_jbs.budget_spent != r_jbn.budget_spent
+        if r_jbs.budget_spent != r_base.budget_spent
+            || r_jbs.budget_spent != r_jbn.budget_spent
             || r_jbs.budget_spent != r_ln.budget_spent
             || r_jbs.budget_spent != r_ls.budget_spent
         {
             eprintln!(
-                "BUDGET MISMATCH {name}: jbs={:?} jbn={:?} ln={:?} ls={:?}",
-                r_jbs.budget_spent, r_jbn.budget_spent, r_ln.budget_spent, r_ls.budget_spent
+                "BUDGET MISMATCH {name}: base={:?} jbs={:?} jbn={:?} ln={:?} ls={:?}",
+                r_base.budget_spent, r_jbs.budget_spent, r_jbn.budget_spent, r_ln.budget_spent, r_ls.budget_spent
             );
             budget_mismatches += 1;
         }
@@ -1063,12 +1260,11 @@ fn run_suite(args: &[String]) {
         let lazy_speed_compile =
             lower_dur + ls_stats.init_codegen + ls_stats.init_link + ls_stats.lazy_compile;
         eprintln!(
-            "ok (jit {}, lazy {}, lazy_cmp {} [{}/{}], loops={})",
+            "ok (base_cold {}, base_warm {}, jit {}, lazy_cmp {}, loops={})",
+            fmt_dur(d_base_cold_1shot),
+            fmt_dur(d_base_warm),
             fmt_dur(d_jbs),
-            fmt_dur(d_ls),
             fmt_dur(lazy_speed_compile),
-            ls_stats.compiled_funcs,
-            ls_stats.total_funcs,
             loops_count
         );
 
@@ -1076,6 +1272,12 @@ fn run_suite(args: &[String]) {
             family: contract_family(&name),
             name,
             decode_ns: d_decode.as_secs_f64() * 1e9,
+            decode_ast_ns: d_decode_ast.as_secs_f64() * 1e9,
+            base_cold_1shot_ns: d_base_cold_1shot.as_secs_f64() * 1e9,
+            base_compile_ns: base_compile.as_secs_f64() * 1e9,
+            base_warm_ns: d_base_warm.as_secs_f64() * 1e9,
+            base_funcs: base_stats.compiled_funcs,
+            base_code_bytes: base_stats.code_bytes,
             compile_none_ns: compile_none.as_secs_f64() * 1e9,
             compile_speed_ns: compile_speed.as_secs_f64() * 1e9,
             lazy_none_compile_ns: lazy_none_compile.as_secs_f64() * 1e9,
@@ -1100,6 +1302,10 @@ fn run_suite(args: &[String]) {
     println!("Coverage: {passed}/{total} passed, {failed} failed, {budget_mismatches} ExBudget mismatches\n");
 
     let gm_decode = geomean(&rows.iter().map(|r| r.decode_ns).collect::<Vec<_>>());
+    let gm_decode_ast = geomean(&rows.iter().map(|r| r.decode_ast_ns).collect::<Vec<_>>());
+    let gm_base_cold_1shot = geomean(&rows.iter().map(|r| r.base_cold_1shot_ns).collect::<Vec<_>>());
+    let gm_base_compile = geomean(&rows.iter().map(|r| r.base_compile_ns).collect::<Vec<_>>());
+    let gm_base_warm = geomean(&rows.iter().map(|r| r.base_warm_ns).collect::<Vec<_>>());
     let gm_c_none = geomean(&rows.iter().map(|r| r.compile_none_ns).collect::<Vec<_>>());
     let gm_c_speed = geomean(&rows.iter().map(|r| r.compile_speed_ns).collect::<Vec<_>>());
     let gm_lc_none = geomean(&rows.iter().map(|r| r.lazy_none_compile_ns).collect::<Vec<_>>());
@@ -1110,6 +1316,7 @@ fn run_suite(args: &[String]) {
     let gm_ls_eval = geomean(&rows.iter().map(|r| r.lazy_speed_ns).collect::<Vec<_>>());
     let gm_jf_eval = geomean(&rows.iter().map(|r| r.jf_speed_ns).collect::<Vec<_>>());
 
+    let gm_base_e2e = geomean(&rows.iter().map(|r| r.decode_ast_ns + r.base_warm_ns).collect::<Vec<_>>());
     let gm_jbn_e2e = geomean(&rows.iter().map(|r| r.decode_ns + r.jb_none_ns).collect::<Vec<_>>());
     let gm_jbs_e2e = geomean(&rows.iter().map(|r| r.decode_ns + r.jb_speed_ns).collect::<Vec<_>>());
     let gm_ln_e2e = geomean(&rows.iter().map(|r| r.decode_ns + r.lazy_none_ns).collect::<Vec<_>>());
@@ -1138,68 +1345,91 @@ fn run_suite(args: &[String]) {
 
     println!("=== Geometric Mean Across {passed} Scripts ===");
     println!(
-        "{:<30} | {:>12} | {:>12} | {:>10}",
-        "JIT Engine / Mode", "Eval Only", "Decode+Eval", "vs JIT-B"
+        "{:<32} | {:>12} | {:>12} | {:>10}",
+        "JIT Engine / Mode", "Eval Only", "Decode+Eval", "vs T1-Warm"
     );
-    println!("{}", "-".repeat(74));
+    println!("{}", "-".repeat(76));
     for (label, eval_ns, e2e_ns) in [
-        ("Eager JIT-Budget (opt=none)", gm_jbn_eval, gm_jbn_e2e),
-        ("Eager JIT-Budget (opt=speed)", gm_jbs_eval, gm_jbs_e2e),
-        ("Lazy JIT-Budget  (opt=none)", gm_ln_eval, gm_ln_e2e),
-        ("Lazy JIT-Budget  (opt=speed)", gm_ls_eval, gm_ls_e2e),
-        ("JIT-Fast         (opt=speed)", gm_jf_eval, gm_jf_e2e),
         (
-            "Lazy JIT Cold 1-Shot (none)",
+            "Tier-1 Baseline Cold 1-Shot",
+            gm_base_compile + gm_base_warm,
+            gm_base_cold_1shot,
+        ),
+        ("Tier-1 Baseline Warm", gm_base_warm, gm_base_e2e),
+        ("Tier-2 Eager JIT-B (opt=none)", gm_jbn_eval, gm_jbn_e2e),
+        ("Tier-2 Eager JIT-B (opt=speed)", gm_jbs_eval, gm_jbs_e2e),
+        ("Tier-2 Lazy JIT-B  (opt=none)", gm_ln_eval, gm_ln_e2e),
+        ("Tier-2 Lazy JIT-B  (opt=speed)", gm_ls_eval, gm_ls_e2e),
+        ("Tier-2 JIT-Fast    (opt=speed)", gm_jf_eval, gm_jf_e2e),
+        (
+            "Tier-2 Lazy Cold 1-Shot (none)",
             gm_lc_none + gm_ln_eval,
             gm_cold_lazy_none_e2e,
         ),
         (
-            "Lazy JIT Cold 1-Shot (speed)",
+            "Tier-2 Lazy Cold 1-Shot (speed)",
             gm_lc_speed + gm_ls_eval,
             gm_cold_lazy_speed_e2e,
         ),
         (
-            "Eager JIT Cold 1-Shot (speed)",
+            "Tier-2 Eager Cold 1-Shot (spd)",
             gm_c_speed + gm_jbs_eval,
             gm_cold_eager_e2e,
         ),
     ] {
         println!(
-            "{:<30} | {:>12} | {:>12} | {:>9.2}x",
+            "{:<32} | {:>12} | {:>12} | {:>9.2}x",
             label,
             fmt_ns(eval_ns),
             fmt_ns(e2e_ns),
-            gm_jbs_eval / eval_ns,
+            gm_base_warm / eval_ns,
         );
     }
 
     let gm_jit_mem = geomean(&rows.iter().map(|r| r.jit_bytes as f64).collect::<Vec<_>>());
     let gm_funcs = geomean(&rows.iter().map(|r| r.func_count as f64).collect::<Vec<_>>());
     let gm_lazy_funcs = geomean(&rows.iter().map(|r| r.lazy_compiled.max(1) as f64).collect::<Vec<_>>());
+    let gm_base_funcs = geomean(&rows.iter().map(|r| r.base_funcs.max(1) as f64).collect::<Vec<_>>());
     let total_loops: usize = rows.iter().map(|r| r.loops_count).sum();
     let gm_code_kb = geomean(&rows.iter().map(|r| r.code_bytes as f64).collect::<Vec<_>>()) / 1024.0;
     let gm_lazy_kb =
         geomean(&rows.iter().map(|r| r.lazy_code_bytes.max(1) as f64).collect::<Vec<_>>()) / 1024.0;
+    let gm_base_kb =
+        geomean(&rows.iter().map(|r| r.base_code_bytes.max(1) as f64).collect::<Vec<_>>()) / 1024.0;
+    let total_base_ms: f64 = rows.iter().map(|r| r.base_compile_ns).sum::<f64>() / 1e6;
     let total_compile_s: f64 = rows.iter().map(|r| r.compile_speed_ns).sum::<f64>() / 1e9;
     let total_lazy_s: f64 = rows.iter().map(|r| r.lazy_speed_compile_ns).sum::<f64>() / 1e9;
 
-    println!("\n=== Flat Decode, Eager vs Lazy Compile Cost, & JIT Arena Allocation ===");
-    println!("Flat Decode (AST): {}", fmt_ns(gm_decode));
+    println!("\n=== Flat Decode, Tier-1 vs Tier-2 Compile Cost, & Arena Allocation ===");
     println!(
-        "Eager Compile(none): {} | Compile(speed): {} (total {:.2}s) | Lazy(none): {} | Lazy(speed): {} (total {:.2}s, {:.2}x faster)",
+        "Flat Decode (Term): {} | FlatAst Decode: {} ({:.2}x)",
+        fmt_ns(gm_decode),
+        fmt_ns(gm_decode_ast),
+        gm_decode / gm_decode_ast
+    );
+    println!(
+        "Tier-1 Baseline Compile: {} (total {:.1} ms across {}, {:.1}x faster than Tier-2 Lazy none) | True Cold 1-Shot (Dec+Cmp+Exec): {}",
+        fmt_ns(gm_base_compile),
+        total_base_ms,
+        passed,
+        gm_lc_none / gm_base_compile,
+        fmt_ns(gm_base_cold_1shot),
+    );
+    println!(
+        "Tier-2 Eager(none): {} | Eager(speed): {} (total {:.2}s) | Lazy(none): {} | Lazy(speed): {} (total {:.2}s)",
         fmt_ns(gm_c_none),
         fmt_ns(gm_c_speed),
         total_compile_s,
         fmt_ns(gm_lc_none),
         fmt_ns(gm_lc_speed),
         total_lazy_s,
-        gm_c_speed / gm_lc_speed
     );
     println!(
-        "Geomean Funcs: {:.1} eager -> {:.1} lazy ({:.1}%) | Code: {:.1} KB -> {:.1} KB | Loops detected: {} | JIT ArenaMem: {:.1} KB",
+        "Geomean Funcs: {:.1} T1 ({:.1} KB) | {:.1} -> {:.1} T2 ({:.1} -> {:.1} KB) | Loops: {} | JIT ArenaMem: {:.1} KB",
+        gm_base_funcs,
+        gm_base_kb,
         gm_funcs,
         gm_lazy_funcs,
-        100.0 * gm_lazy_funcs / gm_funcs,
         gm_code_kb,
         gm_lazy_kb,
         total_loops,
@@ -1208,56 +1438,58 @@ fn run_suite(args: &[String]) {
 
     println!("\n=== Per-Contract-Family Geometric Mean ===");
     println!(
-        "{:<14} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
-        "Family", "Count", "JIT-B(Sp)", "Lazy-B(Sp)", "JIT-F(Sp)", "EagerCmp", "LazyCmp"
+        "{:<14} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
+        "Family", "Count", "Base Cold", "Base Warm", "T2 JIT-B", "T2 JIT-F", "BaseCmp", "T2 LazyCmp"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(100));
     let mut families: Vec<&'static str> = rows.iter().map(|r| r.family).collect();
     families.sort_unstable();
     families.dedup();
     for fam in families {
         let frows: Vec<&SuiteRow> = rows.iter().filter(|r| r.family == fam).collect();
+        let g_bcold = geomean(&frows.iter().map(|r| r.base_cold_1shot_ns).collect::<Vec<_>>());
+        let g_bwarm = geomean(&frows.iter().map(|r| r.base_warm_ns).collect::<Vec<_>>());
         let g_jbs = geomean(&frows.iter().map(|r| r.jb_speed_ns).collect::<Vec<_>>());
-        let g_ls = geomean(&frows.iter().map(|r| r.lazy_speed_ns).collect::<Vec<_>>());
         let g_jfs = geomean(&frows.iter().map(|r| r.jf_speed_ns).collect::<Vec<_>>());
-        let g_cmp = geomean(&frows.iter().map(|r| r.compile_speed_ns).collect::<Vec<_>>());
+        let g_bcmp = geomean(&frows.iter().map(|r| r.base_compile_ns).collect::<Vec<_>>());
         let g_lcmp = geomean(&frows.iter().map(|r| r.lazy_speed_compile_ns).collect::<Vec<_>>());
         println!(
-            "{:<14} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
+            "{:<14} | {:>5} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
             fam,
             frows.len(),
+            fmt_ns(g_bcold),
+            fmt_ns(g_bwarm),
             fmt_ns(g_jbs),
-            fmt_ns(g_ls),
             fmt_ns(g_jfs),
-            fmt_ns(g_cmp),
+            fmt_ns(g_bcmp),
             fmt_ns(g_lcmp),
         );
     }
 
-    let mut by_eval: Vec<&SuiteRow> = rows.iter().collect();
-    by_eval.sort_by(|a, b| a.jb_speed_ns.partial_cmp(&b.jb_speed_ns).unwrap());
+    let mut by_cold: Vec<&SuiteRow> = rows.iter().collect();
+    by_cold.sort_by(|a, b| a.base_cold_1shot_ns.partial_cmp(&b.base_cold_1shot_ns).unwrap());
 
-    println!("\n=== Top 5 Fastest & Slowest Scripts (JIT-Budget Speed) ===");
-    for r in by_eval.iter().take(5) {
+    println!("\n=== Top 5 Fastest & Slowest Cold 1-Shot Scripts (Tier-1 Baseline Decode+Compile+Exec) ===");
+    for r in by_cold.iter().take(5) {
         println!(
-            "  FAST {:<28} JIT-B {:>9}, LazyCmp {:>9} ({}/{}), EagerCmp {:>9}",
+            "  FAST {:<28} Cold {:>9} (Dec {:>8}, Cmp {:>8}, Warm {:>8}), T2 LazyCmp {:>9}",
             r.name,
-            fmt_ns(r.jb_speed_ns),
-            fmt_ns(r.lazy_speed_compile_ns),
-            r.lazy_compiled,
-            r.func_count,
-            fmt_ns(r.compile_speed_ns)
+            fmt_ns(r.base_cold_1shot_ns),
+            fmt_ns(r.decode_ast_ns),
+            fmt_ns(r.base_compile_ns),
+            fmt_ns(r.base_warm_ns),
+            fmt_ns(r.lazy_speed_compile_ns)
         );
     }
-    for r in by_eval.iter().rev().take(5) {
+    for r in by_cold.iter().rev().take(5) {
         println!(
-            "  SLOW {:<28} JIT-B {:>9}, LazyCmp {:>9} ({}/{}), EagerCmp {:>9}",
+            "  SLOW {:<28} Cold {:>9} (Dec {:>8}, Cmp {:>8}, Warm {:>8}), T2 LazyCmp {:>9}",
             r.name,
-            fmt_ns(r.jb_speed_ns),
-            fmt_ns(r.lazy_speed_compile_ns),
-            r.lazy_compiled,
-            r.func_count,
-            fmt_ns(r.compile_speed_ns)
+            fmt_ns(r.base_cold_1shot_ns),
+            fmt_ns(r.decode_ast_ns),
+            fmt_ns(r.base_compile_ns),
+            fmt_ns(r.base_warm_ns),
+            fmt_ns(r.lazy_speed_compile_ns)
         );
     }
 }
@@ -1265,13 +1497,14 @@ fn run_suite(args: &[String]) {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("uplcane — Experimental Cranelift JIT Runtime for Untyped Plutus Core");
+        eprintln!("uplcane — Experimental 2-Tier JIT Runtime for Untyped Plutus Core");
         eprintln!("Usage:");
         eprintln!("  uplcane bench");
         eprintln!("  uplcane analyze");
         eprintln!("  uplcane suite [dir]");
         eprintln!("  uplcane conformance [dir]");
-        eprintln!("  uplcane eval <file> [--engine eager|lazy|fast|all] [--opt none|speed] [--unbudgeted]");
+        eprintln!("  uplcane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted]");
+        eprintln!("  uplcane gameboy [--rom demo|selftest|<path.gb>] [--frames N] [--engine fast|lazy|eager|baseline] [--out file.png] [--dump-uplc file.uplc] [--no-render] [--full]");
         eprintln!("  uplcane inspect <file>");
         process::exit(1);
     }
@@ -1282,6 +1515,7 @@ fn main() {
         "suite" => run_suite(&args[2..]),
         "conformance" => run_conformance(&args[2..]),
         "eval" => run_eval(&args[2..]),
+        "gameboy" => run_gameboy(&args[2..]),
         "inspect" => run_inspect(&args[2..]),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -1338,10 +1572,10 @@ fn run_conformance(args: &[String]) {
             "evaluation failure" => match parse_program(&src) {
                 Err(e) => Some(format!("parse error (expected eval fail): {e}")),
                 Ok(prog) => {
-                    let ir = lower_program_with_readback(&prog).unwrap();
-                    let jit = engine
-                        .compile(
-                            &ir,
+                    let fast_ast = FlatAst::from_program(&prog);
+                    let baseline = engine
+                        .compile_baseline(
+                            fast_ast,
                             JitConfig {
                                 track_budget: true,
                                 capture_clif: false,
@@ -1349,12 +1583,13 @@ fn run_conformance(args: &[String]) {
                             },
                         )
                         .unwrap();
-                    if jit.execute_term(budget).is_ok() {
-                        Some("JIT succeeded (expected failure)".into())
+                    if baseline.execute_term(budget).is_ok() {
+                        Some("Baseline JIT succeeded (expected failure)".into())
                     } else {
-                        let lazy = engine
-                            .compile_lazy(
-                                ir,
+                        let ir = lower_program_with_readback(&prog).unwrap();
+                        let jit = engine
+                            .compile(
+                                &ir,
                                 JitConfig {
                                     track_budget: true,
                                     capture_clif: false,
@@ -1362,35 +1597,9 @@ fn run_conformance(args: &[String]) {
                                 },
                             )
                             .unwrap();
-                        if lazy.execute_term(budget).is_ok() {
-                            Some("Lazy JIT succeeded (expected failure)".into())
+                        if jit.execute_term(budget).is_ok() {
+                            Some("JIT succeeded (expected failure)".into())
                         } else {
-                            None
-                        }
-                    }
-                }
-            },
-            exp_src => match (parse_program(&src), parse_program(exp_src)) {
-                (Err(e), _) => Some(format!("input parse error: {e}")),
-                (_, Err(e)) => Some(format!("expected parse error: {e}")),
-                (Ok(prog), Ok(exp_prog)) => {
-                    let ir = lower_program_with_readback(&prog).unwrap();
-                    let jit = engine
-                        .compile(
-                            &ir,
-                            JitConfig {
-                                track_budget: true,
-                                capture_clif: false,
-                                opt_level: OptLevel::None,
-                            },
-                        )
-                        .unwrap();
-                    match jit.execute_term(budget) {
-                        Err(e) => Some(format!("JIT err: {e}")),
-                        Ok(t_jit) if !alpha_eq_term(&t_jit, &exp_prog.term) => {
-                            Some(format!("JIT value mismatch\n    got: {t_jit:?}\n    exp: {:?}", exp_prog.term))
-                        }
-                        Ok(_) => {
                             let lazy = engine
                                 .compile_lazy(
                                     ir,
@@ -1401,21 +1610,83 @@ fn run_conformance(args: &[String]) {
                                     },
                                 )
                                 .unwrap();
-                            match lazy.execute_term(budget) {
-                                Err(e) => Some(format!("Lazy JIT err: {e}")),
-                                Ok(t_lazy) if !alpha_eq_term(&t_lazy, &exp_prog.term) => {
-                                    Some(format!("Lazy JIT value mismatch\n    got: {t_lazy:?}\n    exp: {:?}", exp_prog.term))
+                            if lazy.execute_term(budget).is_ok() {
+                                Some("Lazy JIT succeeded (expected failure)".into())
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            },
+            exp_src => match (parse_program(&src), parse_program(exp_src)) {
+                (Err(e), _) => Some(format!("input parse error: {e}")),
+                (_, Err(e)) => Some(format!("expected parse error: {e}")),
+                (Ok(prog), Ok(exp_prog)) => {
+                    let fast_ast = FlatAst::from_program(&prog);
+                    let baseline = engine
+                        .compile_baseline(
+                            fast_ast,
+                            JitConfig {
+                                track_budget: true,
+                                capture_clif: false,
+                                opt_level: OptLevel::None,
+                            },
+                        )
+                        .unwrap();
+                    match baseline.execute_term(budget) {
+                        Err(e) => Some(format!("Baseline JIT err: {e}")),
+                        Ok(t_base) if !alpha_eq_term(&t_base, &exp_prog.term) => {
+                            Some(format!("Baseline JIT value mismatch\n    got: {t_base:?}\n    exp: {:?}", exp_prog.term))
+                        }
+                        Ok(_) => {
+                            let ir = lower_program_with_readback(&prog).unwrap();
+                            let jit = engine
+                                .compile(
+                                    &ir,
+                                    JitConfig {
+                                        track_budget: true,
+                                        capture_clif: false,
+                                        opt_level: OptLevel::None,
+                                    },
+                                )
+                                .unwrap();
+                            match jit.execute_term(budget) {
+                                Err(e) => Some(format!("JIT err: {e}")),
+                                Ok(t_jit) if !alpha_eq_term(&t_jit, &exp_prog.term) => {
+                                    Some(format!("JIT value mismatch\n    got: {t_jit:?}\n    exp: {:?}", exp_prog.term))
                                 }
                                 Ok(_) => {
-                                    let b_jit = jit.execute(ExBudget::default_budget());
-                                    let b_lazy = lazy.execute(ExBudget::default_budget());
-                                    if b_jit.budget_spent != b_lazy.budget_spent {
-                                        Some(format!(
-                                            "Budget delta JIT={:?} LAZY={:?}",
-                                            b_jit.budget_spent, b_lazy.budget_spent
-                                        ))
-                                    } else {
-                                        None
+                                    let lazy = engine
+                                        .compile_lazy(
+                                            ir,
+                                            JitConfig {
+                                                track_budget: true,
+                                                capture_clif: false,
+                                                opt_level: OptLevel::None,
+                                            },
+                                        )
+                                        .unwrap();
+                                    match lazy.execute_term(budget) {
+                                        Err(e) => Some(format!("Lazy JIT err: {e}")),
+                                        Ok(t_lazy) if !alpha_eq_term(&t_lazy, &exp_prog.term) => {
+                                            Some(format!("Lazy JIT value mismatch\n    got: {t_lazy:?}\n    exp: {:?}", exp_prog.term))
+                                        }
+                                        Ok(_) => {
+                                            let b_base = baseline.execute(ExBudget::default_budget());
+                                            let b_jit = jit.execute(ExBudget::default_budget());
+                                            let b_lazy = lazy.execute(ExBudget::default_budget());
+                                            if b_base.budget_spent != b_jit.budget_spent
+                                                || b_jit.budget_spent != b_lazy.budget_spent
+                                            {
+                                                Some(format!(
+                                                    "Budget delta BASE={:?} JIT={:?} LAZY={:?}",
+                                                    b_base.budget_spent, b_jit.budget_spent, b_lazy.budget_spent
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1437,5 +1708,200 @@ fn run_conformance(args: &[String]) {
     }
     if !failed.is_empty() {
         process::exit(1);
+    }
+}
+
+fn run_gameboy(args: &[String]) {
+    let mut rom_spec = "demo".to_string();
+    let mut frames: u32 = 60;
+    let mut engine_mode = "fast".to_string();
+    let mut out_png: Option<String> = None;
+    let mut dump_uplc: Option<String> = None;
+    let mut render = true;
+    let mut full_res = false;
+    let mut joypad: u8 = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rom" => {
+                i += 1;
+                rom_spec = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("--rom requires value"));
+            }
+            "--frames" => {
+                i += 1;
+                frames = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("--frames expects positive integer");
+                        process::exit(1);
+                    });
+            }
+            "--engine" => {
+                i += 1;
+                engine_mode = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("--engine requires value"));
+            }
+            "--out" => {
+                i += 1;
+                out_png = args.get(i).cloned();
+            }
+            "--dump-uplc" => {
+                i += 1;
+                dump_uplc = args.get(i).cloned();
+            }
+            "--no-render" => render = false,
+            "--full" => full_res = true,
+            "--joypad" => {
+                i += 1;
+                joypad = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+            other => {
+                eprintln!("unknown gameboy flag: {other}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let rom_bytes = match rom_spec.as_str() {
+        "demo" => build_demo_rom(),
+        "selftest" => build_selftest_rom(),
+        path => fs::read(path).unwrap_or_else(|e| {
+            eprintln!("failed to read ROM '{path}': {e}");
+            process::exit(1);
+        }),
+    };
+
+    let t_build = Instant::now();
+    let uplc = build_gameboy_uplc(&rom_bytes, frames, joypad, render);
+    let node_count = uplc.node_count();
+    if let Some(ref dump_path) = dump_uplc {
+        let txt = uplc.to_uplc_text();
+        fs::write(dump_path, txt).unwrap_or_else(|e| {
+            eprintln!("failed to write '{dump_path}': {e}");
+            process::exit(1);
+        });
+        println!("Dumped pure UPLC 1.1.0 Game Boy emulator to {dump_path} ({node_count} nodes)");
+    }
+    let prog = uplc.to_program();
+    let build_dt = t_build.elapsed();
+
+    let engine = JitEngine::new().expect("init JitEngine");
+    let budget = ExBudget::unlimited();
+
+    let (compile_dt, run_dt, eval_res) = match engine_mode.as_str() {
+        "baseline" => {
+            let fast_ast = FlatAst::from_program(&prog);
+            let tc = Instant::now();
+            let compiled = engine
+                .compile_baseline(
+                    fast_ast,
+                    JitConfig {
+                        track_budget: false,
+                        capture_clif: false,
+                        opt_level: OptLevel::None,
+                    },
+                )
+                .unwrap();
+            let c_dt = tc.elapsed();
+            let tr = Instant::now();
+            let res = compiled.execute(budget);
+            let r_dt = tr.elapsed();
+            (c_dt, r_dt, res)
+        }
+        "eager" | "fast" => {
+            let track_budget = engine_mode != "fast";
+            let tc = Instant::now();
+            let ir = lower_program(&prog).unwrap();
+            let compiled = engine
+                .compile(
+                    &ir,
+                    JitConfig {
+                        track_budget,
+                        capture_clif: false,
+                        opt_level: OptLevel::Speed,
+                    },
+                )
+                .unwrap();
+            let c_dt = tc.elapsed();
+            let tr = Instant::now();
+            let res = compiled.execute(budget);
+            let r_dt = tr.elapsed();
+            (c_dt, r_dt, res)
+        }
+        "lazy" => {
+            let tc = Instant::now();
+            let ir = lower_program(&prog).unwrap();
+            let compiled = engine
+                .compile_lazy(
+                    ir,
+                    JitConfig {
+                        track_budget: false,
+                        capture_clif: false,
+                        opt_level: OptLevel::Speed,
+                    },
+                )
+                .unwrap();
+            let c_dt = tc.elapsed();
+            let tr = Instant::now();
+            let res = compiled.execute(budget);
+            let r_dt = tr.elapsed();
+            (c_dt, r_dt, res)
+        }
+        other => {
+            eprintln!("unknown engine '{other}' (expected fast|lazy|eager|baseline)");
+            process::exit(1);
+        }
+    };
+
+    let gb = GameBoyRunResult::decode(&eval_res).unwrap_or_else(|e| {
+        eprintln!("Game Boy UPLC decode error: {e}");
+        process::exit(1);
+    });
+
+    let run_s = run_dt.as_secs_f64().max(1e-9);
+    let mhz = (gb.total_cycles as f64) / run_s / 1_000_000.0;
+    let fps = (frames as f64) / run_s;
+    let dmg_speedup = (gb.total_cycles as f64) / (run_s * GB_CPU_HZ);
+
+    println!(
+        "=== UPLC Game Boy (rom={rom_spec}, engine={engine_mode}, frames={frames}, render={render}) ==="
+    );
+    println!(
+        "UPLC AST: {node_count} nodes (build {:.2} ms) | JIT compile: {:.2} ms | Run: {:.2} ms",
+        build_dt.as_secs_f64() * 1000.0,
+        compile_dt.as_secs_f64() * 1000.0,
+        run_dt.as_secs_f64() * 1000.0,
+    );
+    println!(
+        "Speed: {} T-cycles -> {:.2} MHz ({:.2}x DMG 4.19 MHz) | {:.1} FPS",
+        gb.total_cycles, mhz, dmg_speedup, fps
+    );
+    println!(
+        "Regs: PC=0x{:04X} SP=0x{:04X} A={:02X} F={:02X} BC={:02X}{:02X} DE={:02X}{:02X} HL={:02X}{:02X}",
+        gb.pc, gb.sp, gb.a, gb.f, gb.b, gb.c, gb.d, gb.e, gb.h, gb.l
+    );
+    if !gb.serial.is_empty() {
+        println!("Serial: {:?}", String::from_utf8_lossy(&gb.serial));
+    }
+    if render && !gb.framebuffer.is_empty() {
+        if let Some(ref png_path) = out_png {
+            write_png_dmg(Path::new(png_path), &gb.framebuffer, 3).unwrap_or_else(|e| {
+                eprintln!("failed to write PNG '{png_path}': {e}");
+                process::exit(1);
+            });
+            println!("Saved 480x432 DMG PNG to {png_path}");
+        }
+        print!("{}", render_ansi_dmg(&gb.framebuffer, full_res));
     }
 }

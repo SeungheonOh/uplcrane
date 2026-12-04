@@ -1,6 +1,6 @@
 use std::path::Path;
 use uplcane::{
-    ExBudget, JitConfig, JitEngine, OptLevel, alpha_eq_term, lower_program_with_readback,
+    ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, alpha_eq_term, lower_program_with_readback,
     parse_program,
 };
 
@@ -55,6 +55,21 @@ fn test_plutus_official_conformance() {
                         continue;
                     }
                 };
+                let fast_ast = FlatAst::from_program(&prog);
+                let baseline = engine
+                    .compile_baseline(
+                        fast_ast,
+                        JitConfig {
+                            track_budget: true,
+                            capture_clif: false,
+                            opt_level: OptLevel::None,
+                        },
+                    )
+                    .unwrap();
+                if baseline.execute_term(budget).is_ok() {
+                    failures.push(format!("{rel}: Baseline JIT unexpectedly succeeded"));
+                    continue;
+                }
                 let ir = lower_program_with_readback(&prog).unwrap();
                 let jit = engine
                     .compile(
@@ -100,6 +115,28 @@ fn test_plutus_official_conformance() {
                         continue;
                     }
                 };
+                let fast_ast = FlatAst::from_program(&prog);
+                let baseline = engine
+                    .compile_baseline(
+                        fast_ast,
+                        JitConfig {
+                            track_budget: true,
+                            capture_clif: false,
+                            opt_level: OptLevel::None,
+                        },
+                    )
+                    .unwrap();
+                let t_base = match baseline.execute_term(budget) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        failures.push(format!("{rel}: Baseline JIT error: {e}"));
+                        continue;
+                    }
+                };
+                if !alpha_eq_term(&t_base, &exp_prog.term) {
+                    failures.push(format!("{rel}: Baseline JIT value mismatch\n  got: {t_base:?}\n  exp: {:?}", exp_prog.term));
+                    continue;
+                }
                 let ir = lower_program_with_readback(&prog).unwrap();
                 let jit = engine
                     .compile(
@@ -143,13 +180,14 @@ fn test_plutus_official_conformance() {
                     failures.push(format!("{rel}: Lazy JIT value mismatch\n  got: {t_lazy:?}\n  exp: {:?}", exp_prog.term));
                     continue;
                 }
-                // Check exact ExBudget parity between Eager JIT and Lazy JIT
+                // Check exact ExBudget parity across Baseline JIT, Eager JIT, and Lazy JIT
+                let b_base = baseline.execute(ExBudget::default_budget());
                 let b_jit = jit.execute(ExBudget::default_budget());
                 let b_lazy = lazy.execute(ExBudget::default_budget());
-                if b_jit.budget_spent != b_lazy.budget_spent {
+                if b_base.budget_spent != b_jit.budget_spent || b_jit.budget_spent != b_lazy.budget_spent {
                     failures.push(format!(
-                        "{rel}: budget delta JIT={:?} LAZY={:?}",
-                        b_jit.budget_spent, b_lazy.budget_spent
+                        "{rel}: budget delta BASE={:?} JIT={:?} LAZY={:?}",
+                        b_base.budget_spent, b_jit.budget_spent, b_lazy.budget_spent
                     ));
                 }
             }

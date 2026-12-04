@@ -90,6 +90,8 @@ pub const CTX_OFF_BUMP_PTR: i32 = offset_of!(RuntimeCtx, bump_ptr) as i32;
 pub const CTX_OFF_BUMP_END: i32 = offset_of!(RuntimeCtx, bump_end) as i32;
 pub const CTX_OFF_CPU_BUDGET: i32 = offset_of!(RuntimeCtx, cpu_budget) as i32;
 pub const CTX_OFF_MEM_BUDGET: i32 = offset_of!(RuntimeCtx, mem_budget) as i32;
+pub const CTX_OFF_LAZY_INNER: i32 = offset_of!(RuntimeCtx, lazy_inner) as i32;
+pub const CTX_OFF_RT_HELPERS: i32 = offset_of!(RuntimeCtx, rt_helpers) as i32;
 
 pub const CLOSURE_HEADER_SIZE: usize = std::mem::size_of::<ClosureObj>();
 pub const DELAY_HEADER_SIZE: usize = std::mem::size_of::<DelayObj>();
@@ -216,6 +218,8 @@ pub struct RuntimeCtx {
     pub bump_end: *mut u8,
     pub cpu_budget: i64,
     pub mem_budget: i64,
+    pub lazy_inner: usize,
+    pub rt_helpers: [usize; 14],
     pub track_budget: bool,
     pub initial_budget: ExBudget,
     pub arena: BumpArena,
@@ -249,6 +253,26 @@ pub struct RuntimeCtx {
     const_values_len: usize,
 }
 
+#[inline]
+pub fn default_rt_helpers() -> [usize; 14] {
+    [
+        rt_alloc_slow as *const () as usize,
+        rt_const as *const () as usize,
+        rt_make_builtin as *const () as usize,
+        rt_apply_slow as *const () as usize,
+        rt_force_slow as *const () as usize,
+        rt_builtin_1 as *const () as usize,
+        rt_builtin_2 as *const () as usize,
+        rt_builtin_3 as *const () as usize,
+        rt_builtin_4 as *const () as usize,
+        rt_builtin_6 as *const () as usize,
+        rt_error as *const () as usize,
+        rt_type_error as *const () as usize,
+        rt_out_of_budget as *const () as usize,
+        rt_case_coerce as *const () as usize,
+    ]
+}
+
 impl RuntimeCtx {
     pub fn new(budget: ExBudget, track_budget: bool, constants: &[Constant]) -> Self {
         let mut arena = BumpArena::new();
@@ -258,6 +282,8 @@ impl RuntimeCtx {
             bump_end,
             cpu_budget: budget.cpu,
             mem_budget: budget.mem,
+            lazy_inner: 0,
+            rt_helpers: default_rt_helpers(),
             track_budget,
             initial_budget: budget,
             arena,
@@ -944,6 +970,9 @@ impl RuntimeCtx {
                     let a = decode_fixnum_unchecked(args[0]);
                     let b = decode_fixnum_unchecked(args[1]);
                     let q = builtins::i64_div_floor(a, b)?;
+                    if (MIN_FIXNUM..=MAX_FIXNUM).contains(&q) {
+                        return Ok(encode_fixnum(q));
+                    }
                     return Ok(self.alloc_bigint(BigInt::from(q)));
                 }
                 let a = self.as_bigint(args[0])?;
@@ -958,7 +987,11 @@ impl RuntimeCtx {
                     if b == 0 {
                         return Err(EvalError::BuiltinError("division by zero".into()));
                     }
-                    return Ok(self.alloc_bigint(BigInt::from(a / b)));
+                    let q = a / b;
+                    if (MIN_FIXNUM..=MAX_FIXNUM).contains(&q) {
+                        return Ok(encode_fixnum(q));
+                    }
+                    return Ok(self.alloc_bigint(BigInt::from(q)));
                 }
                 let a = self.as_bigint(args[0])?;
                 let b = self.as_bigint(args[1])?;
@@ -1021,6 +1054,19 @@ impl RuntimeCtx {
                 Ok(self.alloc_bytestring(out))
             }
             Builtin::ConsByteString => {
+                if (args[0] & 1) == 0 {
+                    let byte_i = decode_fixnum_unchecked(args[0]);
+                    let bs = self.as_bytestring(args[1])?;
+                    let b = u8::try_from(byte_i).map_err(|_| {
+                        EvalError::BuiltinError(format!(
+                            "consByteString byte out of Word8 range: {byte_i}"
+                        ))
+                    })?;
+                    let mut out = Vec::with_capacity(bs.len() + 1);
+                    out.push(b);
+                    out.extend_from_slice(bs);
+                    return Ok(self.alloc_bytestring(out));
+                }
                 let byte = self.as_bigint(args[0])?;
                 let bs = self.as_bytestring(args[1])?;
                 let out = builtins::cons_bytestring(&byte, bs)?;
@@ -1039,6 +1085,16 @@ impl RuntimeCtx {
             }
             Builtin::IndexByteString => {
                 let bs = self.as_bytestring(args[0])?;
+                if (args[1] & 1) == 0 {
+                    let idx = decode_fixnum_unchecked(args[1]);
+                    if idx >= 0 && (idx as usize) < bs.len() {
+                        return Ok(encode_fixnum(bs[idx as usize] as i64));
+                    }
+                    return Err(EvalError::BuiltinError(format!(
+                        "bytestring index out of bounds: {idx} (len {})",
+                        bs.len()
+                    )));
+                }
                 let idx = self.as_bigint(args[1])?;
                 let byte = builtins::index_bytestring(bs, &idx)?;
                 Ok(encode_fixnum(byte as i64))

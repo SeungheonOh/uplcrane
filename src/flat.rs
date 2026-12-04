@@ -26,7 +26,7 @@ impl fmt::Display for FlatError {
 
 impl std::error::Error for FlatError {}
 
-struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     bytes: &'a [u8],
     byte_pos: usize,
     buf: u64,
@@ -34,7 +34,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
             byte_pos: 0,
@@ -76,7 +76,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    fn read_bit(&mut self) -> Result<bool, FlatError> {
+    pub(crate) fn read_bit(&mut self) -> Result<bool, FlatError> {
         if self.bits == 0 {
             self.refill(1)?;
         }
@@ -87,7 +87,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    fn read_bits(&mut self, n: usize) -> Result<u64, FlatError> {
+    pub(crate) fn read_bits(&mut self, n: usize) -> Result<u64, FlatError> {
         debug_assert!(n <= 56);
         let n32 = n as u32;
         if n32 == 0 {
@@ -103,13 +103,13 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    fn read_u8(&mut self) -> Result<u8, FlatError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, FlatError> {
         Ok(self.read_bits(8)? as u8)
     }
 
     /// Reads Flat filler: `0*1` up to byte boundary.
     #[inline(always)]
-    fn skip_filler(&mut self) -> Result<(), FlatError> {
+    pub(crate) fn skip_filler(&mut self) -> Result<(), FlatError> {
         let rem = self.bits & 7;
         let need = if rem == 0 { 8 } else { rem };
         let val = self.read_bits(need as usize)?;
@@ -120,7 +120,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    fn read_varuint_u64(&mut self) -> Result<u64, FlatError> {
+    pub(crate) fn read_varuint_u64(&mut self) -> Result<u64, FlatError> {
         let mut acc = 0u64;
         let mut shift = 0u32;
         loop {
@@ -169,7 +169,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn read_int_or_fixnum(&mut self) -> Result<Result<i64, BigInt>, FlatError> {
+    pub(crate) fn read_int_or_fixnum(&mut self) -> Result<Result<i64, BigInt>, FlatError> {
         let mut acc = 0u64;
         let mut shift = 0u32;
         loop {
@@ -212,7 +212,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn read_bigint(&mut self) -> Result<BigInt, FlatError> {
+    pub(crate) fn read_bigint(&mut self) -> Result<BigInt, FlatError> {
         match self.read_int_or_fixnum()? {
             Ok(n) => Ok(BigInt::from(n)),
             Err(b) => Ok(b),
@@ -220,7 +220,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn read_bytes(&mut self) -> Result<Vec<u8>, FlatError> {
+    pub(crate) fn read_bytes(&mut self) -> Result<Vec<u8>, FlatError> {
         self.skip_filler()?;
         // Align byte_pos back to byte boundary
         debug_assert!(self.bits.is_multiple_of(8));
@@ -271,7 +271,7 @@ impl<'a> BitReader<'a> {
         Ok(out)
     }
 
-    fn read_list_with<T>(
+    pub(crate) fn read_list_with<T>(
         &mut self,
         mut f: impl FnMut(&mut Self) -> Result<T, FlatError>,
     ) -> Result<Vec<T>, FlatError> {
@@ -445,7 +445,7 @@ fn decode_term(r: &mut BitReader<'_>) -> Result<Term, FlatError> {
     }
 }
 
-fn decode_flat_type(r: &mut BitReader<'_>) -> Result<Type, FlatError> {
+pub(crate) fn decode_flat_type(r: &mut BitReader<'_>) -> Result<Type, FlatError> {
     let mut tags = [0u8; 32];
     let mut len = 0usize;
     while r.read_bit()? {
@@ -531,7 +531,7 @@ fn decode_constant(r: &mut BitReader<'_>) -> Result<Constant, FlatError> {
     decode_constant_value(r, &ty)
 }
 
-fn decode_constant_value(r: &mut BitReader<'_>, ty: &Type) -> Result<Constant, FlatError> {
+pub(crate) fn decode_constant_value(r: &mut BitReader<'_>, ty: &Type) -> Result<Constant, FlatError> {
     match ty {
         Type::Integer => Ok(Constant::Integer(r.read_bigint()?)),
         Type::ByteString => Ok(Constant::ByteString(r.read_bytes()?)),

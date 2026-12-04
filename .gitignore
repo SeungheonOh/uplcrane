@@ -1,5 +1,6 @@
 /target
 .DS_Store
 /gpt2_q8.bin
+/gpt2_pure.flat
 /prompt.bin
 /models

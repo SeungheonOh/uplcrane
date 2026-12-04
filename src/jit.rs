@@ -29,10 +29,11 @@ use crate::ir::{
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
     CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_MEM_BUDGET, ClosureObj, DELAY_HEADER_SIZE,
-    HEAP_CONSTR, HEAP_LIST, ListObj, RuntimeCtx, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK,
-    VAL_ERR, VAL_FALSE, VAL_TRUE, VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1,
-    rt_builtin_2, rt_builtin_3, rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error,
-    rt_force_slow, rt_make_builtin, rt_out_of_budget, rt_type_error,
+    HEAP_ARRAY, HEAP_BYTESTRING, HEAP_CONSTR, HEAP_LIST, ListObj, RuntimeCtx, SLICE_OFF_DATA_PTR,
+    SLICE_OFF_LEN, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE, VAL_TRUE,
+    VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
+    rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error, rt_force_slow, rt_make_builtin,
+    rt_out_of_budget, rt_type_error,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3210,6 +3211,70 @@ impl<'a> FnCompiler<'a> {
                 let val64 = self.b.ins().sextend(types::I64, val8);
                 let encoded = self.b.ins().ishl_imm(val64, 1);
                 self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::IndexByteString | Builtin::IndexArray => {
+                // Note: IndexArray has force_count 1; args here are [arr, idx], IndexByteString has [bs, idx].
+                let a = args[0];
+                let b = args[1];
+                let tag_a = self.b.ins().band_imm(a, TAG_MASK as i64);
+                let is_heap = self.b.ins().icmp_imm(IntCC::Equal, tag_a, TAG_HEAP as i64);
+                let b_bit = self.b.ins().band_imm(b, 1);
+                let b_fix = self.b.ins().icmp_imm(IntCC::Equal, b_bit, 0);
+                let b_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, b, 0);
+                let ok1 = self.b.ins().band(is_heap, b_fix);
+                let pre_ok = self.b.ins().band(ok1, b_nn);
+
+                let hdr_blk = self.b.create_block();
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+
+                self.b.ins().brif(pre_ok, hdr_blk, &[], slow_blk, &[]);
+
+                self.b.switch_to_block(hdr_blk);
+                self.b.seal_block(hdr_blk);
+                let obj_ptr = self.b.ins().iadd_imm(a, -(TAG_HEAP as i64));
+                let hdr = self.b.ins().load(types::I64, MemFlags::new(), obj_ptr, 0);
+                let expected_hdr = if b_kind == Builtin::IndexByteString {
+                    HEAP_BYTESTRING as i64
+                } else {
+                    HEAP_ARRAY as i64
+                };
+                let is_kind = self.b.ins().icmp_imm(IntCC::Equal, hdr, expected_hdr);
+                let slice_len = self.b.ins().load(types::I64, MemFlags::new(), obj_ptr, SLICE_OFF_LEN);
+                let raw_idx = self.b.ins().sshr_imm(b, 1);
+                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, raw_idx, slice_len);
+                let fast_ok = self.b.ins().band(is_kind, in_bounds);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let data_ptr = self.b.ins().load(types::I64, MemFlags::new(), obj_ptr, SLICE_OFF_DATA_PTR);
+                let res_val = if b_kind == Builtin::IndexByteString {
+                    let elem_ptr = self.b.ins().iadd(data_ptr, raw_idx);
+                    let byte8 = self.b.ins().load(types::I8, MemFlags::new(), elem_ptr, 0);
+                    let byte64 = self.b.ins().uextend(types::I64, byte8);
+                    self.b.ins().ishl_imm(byte64, 1)
+                } else {
+                    let byte_off = self.b.ins().ishl_imm(raw_idx, 3);
+                    let elem_ptr = self.b.ins().iadd(data_ptr, byte_off);
+                    self.b.ins().load(types::I64, MemFlags::new(), elem_ptr, 0)
+                };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(res_val)]);
 
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);

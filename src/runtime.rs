@@ -87,6 +87,17 @@ pub struct PoolRefObj {
     pub pool_idx: u64,
 }
 
+#[repr(C)]
+pub struct SlicePoolRefObj {
+    pub header: u64,
+    pub pool_idx: u64,
+    pub data_ptr: usize,
+    pub len: u64,
+}
+
+pub const SLICE_OFF_DATA_PTR: i32 = offset_of!(SlicePoolRefObj, data_ptr) as i32;
+pub const SLICE_OFF_LEN: i32 = offset_of!(SlicePoolRefObj, len) as i32;
+
 pub const CTX_OFF_BUMP_PTR: i32 = offset_of!(RuntimeCtx, bump_ptr) as i32;
 pub const CTX_OFF_BUMP_END: i32 = offset_of!(RuntimeCtx, bump_end) as i32;
 pub const CTX_OFF_CPU_BUDGET: i32 = offset_of!(RuntimeCtx, cpu_budget) as i32;
@@ -398,6 +409,25 @@ impl RuntimeCtx {
         (ptr as u64) | TAG_HEAP
     }
 
+    fn alloc_slice_pool_ref(
+        &mut self,
+        header: u64,
+        pool_idx: u64,
+        data_ptr: usize,
+        len: u64,
+    ) -> Val {
+        let ptr = self.arena_alloc(std::mem::size_of::<SlicePoolRefObj>()) as *mut SlicePoolRefObj;
+        unsafe {
+            ptr.write(SlicePoolRefObj {
+                header,
+                pool_idx,
+                data_ptr,
+                len,
+            });
+        }
+        (ptr as u64) | TAG_HEAP
+    }
+
     pub fn alloc_bigint(&mut self, n: BigInt) -> Val {
         if let Some(small) = n.to_i64()
             && (MIN_FIXNUM..=MAX_FIXNUM).contains(&small)
@@ -410,9 +440,11 @@ impl RuntimeCtx {
     }
 
     pub fn alloc_bytestring(&mut self, bs: Vec<u8>) -> Val {
+        let data_ptr = bs.as_ptr() as usize;
+        let len = bs.len() as u64;
         let idx = self.bytestrings.len() as u64;
         self.bytestrings.push(bs);
-        self.alloc_pool_ref(HEAP_BYTESTRING, idx)
+        self.alloc_slice_pool_ref(HEAP_BYTESTRING, idx, data_ptr, len)
     }
 
     pub fn alloc_string(&mut self, s: String) -> Val {
@@ -446,9 +478,11 @@ impl RuntimeCtx {
     }
 
     pub fn alloc_array(&mut self, elem_ty_id: u64, items: Vec<Val>) -> Val {
+        let data_ptr = items.as_ptr() as usize;
+        let len = items.len() as u64;
         let idx = self.arrays.len() as u64;
         self.arrays.push((elem_ty_id, items));
-        self.alloc_pool_ref(HEAP_ARRAY, idx)
+        self.alloc_slice_pool_ref(HEAP_ARRAY, idx, data_ptr, len)
     }
 
     pub fn alloc_value(&mut self, v: PlutusValue) -> Val {

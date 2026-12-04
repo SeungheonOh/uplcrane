@@ -6,8 +6,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use uplcrane_gb::{
-    GB_CPU_HZ, GB_FRAME_CYCLES, GameBoySession, build_interactive_gameboy_uplc, run_sdl_gameboy,
-    write_png_dmg,
+    GB_CPU_HZ, GB_FRAME_CYCLES, GameBoySession, build_gameboy_uplc,
+    build_interactive_gameboy_uplc, run_sdl_gameboy, write_png_dmg,
 };
 
 const USAGE: &str = "\
@@ -16,7 +16,7 @@ uplcrane-gb — Pure UPLC 1.1.0 Game Boy (DMG) Emulator
 Usage:
   uplcrane-gb play <rom.gb> [--scale N] [--cycles-per-call N] [--baseline] [-v|--verbose]
   uplcrane-gb run  <rom.gb> [--frames N] [--cycles-per-call N] [--out file.png] [--baseline] [-v|--verbose]
-  uplcrane-gb dump <rom.gb> <out.uplc> [-v|--verbose]";
+  uplcrane-gb dump <rom.gb> <out.uplc> [--frames N] [-v|--verbose]";
 
 enum Command {
     Help,
@@ -38,6 +38,7 @@ enum Command {
     Dump {
         rom: String,
         out: String,
+        frames: Option<u32>,
         verbose: bool,
     },
 }
@@ -127,12 +128,17 @@ fn parse_args() -> Result<Command, String> {
         "dump" => {
             let rom = require_pos(&mut it, "rom.gb")?;
             let out = require_pos(&mut it, "out.uplc")?;
-            if let Some(flag) = it.next() {
-                return Err(format!("unknown argument '{flag}'"));
+            let mut frames = None;
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "--frames" => frames = Some(next_arg(&mut it, "--frames")?),
+                    other => return Err(format!("unknown flag '{other}'")),
+                }
             }
             Ok(Command::Dump {
                 rom,
                 out,
+                frames,
                 verbose: pre_verbose,
             })
         }
@@ -237,16 +243,22 @@ fn cmd_run(
     Ok(())
 }
 
-fn cmd_dump(rom_path: &str, out_path: &str, verbose: bool) -> Result<(), String> {
+fn cmd_dump(rom_path: &str, out_path: &str, frames: Option<u32>, verbose: bool) -> Result<(), String> {
     let rom = fs::read(rom_path).map_err(|e| format!("failed to read '{rom_path}': {e}"))?;
     if verbose {
         print_rom_header(&rom);
     }
     let t0 = Instant::now();
-    let uplc = build_interactive_gameboy_uplc(&rom);
+    let uplc = match frames {
+        Some(n) => build_gameboy_uplc(&rom, n, 0, true),
+        None => build_interactive_gameboy_uplc(&rom),
+    };
     let nodes = uplc.node_count();
-    let txt = uplc.to_uplc_text();
+    let txt = uplc.to_uplc_pretty();
     let bytes = txt.len();
+    if let Some(parent) = Path::new(out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+    }
     fs::write(out_path, txt).map_err(|e| format!("failed to write '{out_path}': {e}"))?;
     if verbose {
         println!(
@@ -281,7 +293,12 @@ fn main() {
             baseline,
             verbose,
         } => cmd_run(&rom, frames, cycles_per_call, out_png.as_deref(), baseline, verbose),
-        Command::Dump { rom, out, verbose } => cmd_dump(&rom, &out, verbose),
+        Command::Dump {
+            rom,
+            out,
+            frames,
+            verbose,
+        } => cmd_dump(&rom, &out, frames, verbose),
     });
 
     if let Err(err) = res {

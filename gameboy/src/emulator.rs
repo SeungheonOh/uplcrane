@@ -452,6 +452,127 @@ impl Uplc {
         out
     }
 
+    pub fn to_uplc_pretty(&self) -> String {
+        let mut out = String::with_capacity(256 * 1024);
+        out.push_str("(program 1.1.0\n  ");
+        self.write_pretty(&mut out, 2);
+        out.push_str(")\n");
+        out
+    }
+
+    fn inline_len(&self, limit: usize) -> Option<usize> {
+        let mut len = match self {
+            Uplc::Var(n) => n.len(),
+            Uplc::Int(v) => 16 + if *v < 0 { 1 } else { 0 } + v.unsigned_abs().max(1).ilog10() as usize,
+            Uplc::Bool(b) => if *b { 15 } else { 16 },
+            Uplc::Bytes(bs) => 18 + bs.len() * 2,
+            Uplc::Unit => 13,
+            Uplc::Builtin(_) => 24,
+            Uplc::Lam(p, b) => 7 + p.len() + b.inline_len(limit.saturating_sub(7 + p.len()))?,
+            Uplc::App(f, a) => {
+                let fl = f.inline_len(limit.saturating_sub(3))?;
+                let al = a.inline_len(limit.saturating_sub(3 + fl))?;
+                3 + fl + al
+            }
+            Uplc::Force(e) | Uplc::Delay(e) => 8 + e.inline_len(limit.saturating_sub(8))?,
+            Uplc::Constr(tag, fs) => {
+                let mut acc = 10 + (*tag).max(1).ilog10() as usize;
+                for f in fs {
+                    acc += 1 + f.inline_len(limit.saturating_sub(acc + 1))?;
+                }
+                acc
+            }
+            Uplc::Case(s, bs) => {
+                let mut acc = 7 + s.inline_len(limit.saturating_sub(7))?;
+                for b in bs {
+                    acc += 1 + b.inline_len(limit.saturating_sub(acc + 1))?;
+                }
+                acc
+            }
+        };
+        if let Uplc::Constr(_, _) = self {
+            len = len.max(10);
+        }
+        (len <= limit).then_some(len)
+    }
+
+    fn write_pretty(&self, out: &mut String, indent: usize) {
+        use std::fmt::Write;
+        fn push_indent(out: &mut String, indent: usize) {
+            for _ in 0..indent.min(40) {
+                out.push(' ');
+            }
+        }
+        if self.inline_len(80).is_some() {
+            self.write_text(out);
+            return;
+        }
+        match self {
+            Uplc::Lam(p, b) => {
+                let _ = write!(out, "(lam {p}\n");
+                push_indent(out, indent + 2);
+                b.write_pretty(out, indent + 2);
+                out.push(')');
+            }
+            Uplc::App(f, a) => {
+                if let Uplc::Lam(p, body) = f.as_ref() {
+                    let _ = write!(out, "[(lam {p}\n");
+                    push_indent(out, indent + 2);
+                    body.write_pretty(out, indent + 2);
+                    out.push_str(")\n");
+                    push_indent(out, indent + 2);
+                    a.write_pretty(out, indent + 2);
+                    out.push(']');
+                } else {
+                    out.push('[');
+                    f.write_pretty(out, indent + 2);
+                    out.push('\n');
+                    push_indent(out, indent + 2);
+                    a.write_pretty(out, indent + 2);
+                    out.push(']');
+                }
+            }
+            Uplc::Force(e) => {
+                out.push_str("(force\n");
+                push_indent(out, indent + 2);
+                e.write_pretty(out, indent + 2);
+                out.push(')');
+            }
+            Uplc::Delay(e) => {
+                out.push_str("(delay\n");
+                push_indent(out, indent + 2);
+                e.write_pretty(out, indent + 2);
+                out.push(')');
+            }
+            Uplc::Constr(tag, fs) => {
+                let _ = write!(out, "(constr {tag}");
+                for f in fs {
+                    out.push('\n');
+                    push_indent(out, indent + 2);
+                    f.write_pretty(out, indent + 2);
+                }
+                out.push(')');
+            }
+            Uplc::Case(s, bs) => {
+                out.push_str("(case ");
+                if s.inline_len(60).is_some() {
+                    s.write_text(out);
+                } else {
+                    out.push('\n');
+                    push_indent(out, indent + 2);
+                    s.write_pretty(out, indent + 2);
+                }
+                for b in bs {
+                    out.push('\n');
+                    push_indent(out, indent + 2);
+                    b.write_pretty(out, indent + 2);
+                }
+                out.push(')');
+            }
+            _ => self.write_text(out),
+        }
+    }
+
     fn write_text(&self, out: &mut String) {
         use std::fmt::Write;
         match self {

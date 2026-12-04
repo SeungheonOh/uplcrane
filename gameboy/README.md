@@ -18,8 +18,9 @@ cargo run --offline --release -p uplcrane-gb -- play /path/to/rom.gb --scale 4
 # Headless run & optional PNG render (-v/--verbose prints header, compile timings, regs)
 cargo run --offline --release -p uplcrane-gb -- run /path/to/rom.gb --frames 60 --out frame.png -v
 
-# Export the pure-UPLC 1.1.0 emulator program for a ROM
-cargo run --offline --release -p uplcrane-gb -- dump /path/to/rom.gb emulator.uplc
+# Export formatted interactive or batch pure-UPLC 1.1.0 programs (`gameboy/examples/`)
+cargo run --offline --release -p uplcrane-gb -- dump /path/to/rom.gb gameboy/examples/gameboy_interactive.uplc
+cargo run --offline --release -p uplcrane-gb -- dump /path/to/rom.gb gameboy/examples/gameboy.uplc --frames 60
 ```
 
 ## SDL2 Controls

@@ -34,6 +34,7 @@ On loop-heavy and compute-bound UPLC, Tier-2's register loops and unboxed fixnum
 | `examples/cek_fib.uplc` | Metacircular UPLC 1.1.0 CEK machine in pure UPLC evaluating `fib(100,000) mod 1e9+7` (`10.03T` CPU / `49.4B` Mem) | `0.360 s` / **`0.053 s`** | — | **`6.371 s`** *(official `plutus-core` CEK; direct `fib(100k)`: `0.091 s`)* | **119.9x** *(1.71x faster than direct HS CEK!)* |
 | `examples/cek_selfhost.uplc` | 2-level self-hosting tower: UPLC CEK interpreting quoted UPLC CEK running `fib(12) = 144` (`150.7B` CPU) | `6.54 ms` / **`0.78 ms`** | — | **`92.92 ms`** *(official `plutus-core-1.71.0.0` CEK measured)* | **118.8x** |
 | `examples/tiny_gpt2.uplc` | Pure UPLC 1.1.0 zero-FFI GPT-2 (`32D/2L/4H`, embedded Tiny-Shakespeare weights, `String -> String`, `2.34T` CPU) | `59.54 ms` / **`10.39 ms`** | — | **`1.788 s`** *(official `plutus-core-1.71.0.0` CEK measured)* | **172.1x** |
+| `examples/gpt2_q4.flat` | Pure UPLC 1.1.0 zero-FFI **OpenAI GPT-2 Small 124M** (`84.80 MiB` pre-built FLAT, Q4_0 12L + Q8 `wte`, `2.27–2.38 tok/s`) | — / **`10.52–14.08 s`** *(25–32 toks)* | — | *Pre-built pure Plutus (`--apply-string`)* | — |
 | `gpt2_pure.flat` *(via `build_pure_gpt2.py`)* | Pure UPLC 1.1.0 zero-FFI **OpenAI GPT-2 Small 124M** (`122.95 MiB` embedded FLAT, `listToArray`/`indexArray`/`indexByteString`, `2.62–2.76 tok/s`) | — / **`9.07–12.22 s`** *(25–32 toks)* | — | *Portable pure Plutus (`(lam prompt ...)`)* | — |
 
 > Bump-arena CEKs without GC (like `plutuz` / Aiken arena mode) allocate ~800–1,300 B per loop iteration and free only at the end of evaluation, causing tens of gigabytes of dead frames on multi-million-iteration loops. GC'd CEKs avoid OOMing, but pay hundreds of nanoseconds to microseconds per transition.
@@ -58,12 +59,15 @@ cargo run --offline --release -p uplcrane -- eval examples/cek_selfhost.uplc --e
 cargo run --offline --release -p uplcrane -- eval examples/tiny_gpt2.uplc --engine fast --unbudgeted --apply-string $'ROMEO:\n'
 ```
 
-Pure zero-FFI **OpenAI GPT-2 Small (124M)** (`(lam prompt ...)` embedded in a standalone `122.95 MiB` Plutus FLAT file with zero FFI builtins, using `listToArray` / `indexArray` / `indexByteString`):
+Pure zero-FFI **OpenAI GPT-2 Small (124M)** (`(lam prompt ...)` embedded in Plutus FLAT with zero FFI builtins, using `listToArray` / `indexArray` / `indexByteString`):
 
 ```bash
-uv run --with numpy scripts/prepare_gpt2.py --skip-verify
-uv run --with numpy scripts/build_pure_gpt2.py
-./target/release/uplcrane eval gpt2_pure.flat --engine fast --unbudgeted --apply-string "The secret to writing a fast compiler is" -v
+# Run pre-built 4-bit Q4_0 model directly (84.80 MiB, committed in repo):
+./target/release/uplcrane eval examples/gpt2_q4.flat --engine fast --unbudgeted --apply-string "The secret to writing a fast compiler is" -v
+
+# Or rebuild 4-bit (examples/gpt2_q4.flat) / 8-bit (gpt2_pure.flat, 122.95 MiB):
+uv run --with numpy scripts/build_pure_gpt2_q4.py
+uv run --with numpy scripts/prepare_gpt2.py --skip-verify && uv run --with numpy scripts/build_pure_gpt2.py
 ```
 
 `examples/tiny_gpt2.uplc` uses **zero FFI extensions**—all `28.7 KB` quantized `u8` weights + `6.4 KB` `Q12`/`Q24` params + vocab are embedded directly as Plutus `ByteString` constants, exposing `(lam prompt ...)` (`String -> String`). Run on `uplcrane` or any standard UPLC 1.1.0 CEK evaluator (pass `--apply-string` to apply any prompt without recompiling).

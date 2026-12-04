@@ -1,0 +1,1902 @@
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
+use std::collections::HashMap;
+use std::mem::offset_of;
+use std::ptr;
+
+use crate::ast::{
+    BlsG1, BlsG2, BlsMlResult, Builtin, Constant, EvalError, ExBudget, OutputValue, PlutusData,
+    PlutusValue, Term, Type, cost,
+};
+use crate::builtins;
+
+pub type Val = u64;
+
+pub const MIN_FIXNUM: i64 = -(1i64 << 62);
+pub const MAX_FIXNUM: i64 = (1i64 << 62) - 1;
+
+pub const TAG_MASK: u64 = 7;
+pub const TAG_CLOSURE: u64 = 3;
+pub const TAG_DELAY: u64 = 5;
+pub const TAG_HEAP: u64 = 7;
+
+pub const VAL_UNIT: Val = 0x01;
+pub const VAL_FALSE: Val = 0x09;
+pub const VAL_TRUE: Val = 0x11;
+pub const VAL_ERR: Val = 0x19;
+
+pub const HEAP_CONSTR: u64 = 1;
+pub const HEAP_PAIR: u64 = 2;
+pub const HEAP_LIST: u64 = 3;
+pub const HEAP_BIGINT: u64 = 4;
+pub const HEAP_BYTESTRING: u64 = 5;
+pub const HEAP_STRING: u64 = 6;
+pub const HEAP_DATA: u64 = 7;
+pub const HEAP_PARTIAL_BUILTIN: u64 = 8;
+pub const HEAP_BLS_G1: u64 = 13;
+pub const HEAP_BLS_G2: u64 = 14;
+pub const HEAP_BLS_ML: u64 = 15;
+pub const HEAP_ARRAY: u64 = 16;
+pub const HEAP_VALUE: u64 = 17;
+
+#[repr(C)]
+pub struct ClosureObj {
+    pub code_ptr: usize,
+    pub env_len: u64,
+}
+
+#[repr(C)]
+pub struct DelayObj {
+    pub code_ptr: usize,
+    pub env_len: u64,
+}
+
+#[repr(C)]
+pub struct ConstrObj {
+    pub header: u64,
+    pub ctor_tag: u64,
+    pub fields_len: u64,
+}
+
+#[repr(C)]
+pub struct PairObj {
+    pub header: u64,
+    pub fst: Val,
+    pub snd: Val,
+    pub fst_ty_id: u64,
+    pub snd_ty_id: u64,
+}
+
+#[repr(C)]
+pub struct ListObj {
+    pub header: u64,
+    pub elem_ty_id: u64,
+    pub head: *const ConsNode,
+}
+
+#[repr(C)]
+pub struct ConsNode {
+    pub head: Val,
+    pub next: *const ConsNode,
+}
+
+#[repr(C)]
+pub struct PoolRefObj {
+    pub header: u64,
+    pub pool_idx: u64,
+}
+
+pub const CTX_OFF_BUMP_PTR: i32 = offset_of!(RuntimeCtx, bump_ptr) as i32;
+pub const CTX_OFF_BUMP_END: i32 = offset_of!(RuntimeCtx, bump_end) as i32;
+pub const CTX_OFF_CPU_BUDGET: i32 = offset_of!(RuntimeCtx, cpu_budget) as i32;
+pub const CTX_OFF_MEM_BUDGET: i32 = offset_of!(RuntimeCtx, mem_budget) as i32;
+
+pub const CLOSURE_HEADER_SIZE: usize = std::mem::size_of::<ClosureObj>();
+pub const DELAY_HEADER_SIZE: usize = std::mem::size_of::<DelayObj>();
+pub const CONSTR_HEADER_SIZE: usize = std::mem::size_of::<ConstrObj>();
+
+#[inline]
+pub const fn encode_fixnum(n: i64) -> Val {
+    (n as u64) << 1
+}
+
+#[inline]
+pub const fn decode_fixnum_unchecked(v: Val) -> i64 {
+    (v as i64) >> 1
+}
+
+#[inline]
+pub const fn encode_bool(b: bool) -> Val {
+    if b { VAL_TRUE } else { VAL_FALSE }
+}
+
+pub struct BumpArena {
+    slabs: Vec<Vec<u64>>,
+    next_slab_words: usize,
+}
+
+impl BumpArena {
+    pub fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            next_slab_words: 8 * 1024, // 64 KiB initial slab
+        }
+    }
+
+    /// Allocates a new slab of at least `min_bytes` (aligned to 8 bytes) and returns `(start, end)`.
+    pub fn alloc_slab(&mut self, min_bytes: usize) -> (*mut u8, *mut u8) {
+        let min_words = min_bytes.div_ceil(8).max(self.next_slab_words);
+        let mut slab = Vec::with_capacity(min_words);
+        let ptr = slab.as_mut_ptr() as *mut u8;
+        let end = unsafe { ptr.add(min_words * 8) };
+        self.slabs.push(slab);
+        self.next_slab_words = (self.next_slab_words * 2).min(2 * 1024 * 1024); // cap at 16 MiB
+        (ptr, end)
+    }
+
+    pub fn bytes_allocated(&self, current_ptr: *mut u8) -> usize {
+        if self.slabs.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for slab in &self.slabs[..self.slabs.len() - 1] {
+            total += slab.capacity() * 8;
+        }
+        let last = self.slabs.last().unwrap();
+        let last_start = last.as_ptr() as usize;
+        total + (current_ptr as usize).saturating_sub(last_start)
+    }
+}
+
+impl Default for BumpArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone)]
+pub struct PartialBuiltin {
+    pub builtin: Builtin,
+    pub forces_remaining: u8,
+    pub args: Vec<Val>,
+}
+
+pub struct TypeInterner {
+    types: Vec<Type>,
+    map: HashMap<Type, u64>,
+}
+
+impl TypeInterner {
+    pub fn new() -> Self {
+        let mut s = Self {
+            types: Vec::new(),
+            map: HashMap::new(),
+        };
+        for ty in [
+            Type::Integer,
+            Type::ByteString,
+            Type::String,
+            Type::Unit,
+            Type::Bool,
+            Type::Data,
+            Type::Bls12_381G1Element,
+            Type::Bls12_381G2Element,
+            Type::Bls12_381MlResult,
+            Type::Value,
+        ] {
+            s.intern(&ty);
+        }
+        s
+    }
+
+    pub fn intern(&mut self, ty: &Type) -> u64 {
+        if let Some(&id) = self.map.get(ty) {
+            return id;
+        }
+        let id = self.types.len() as u64;
+        self.types.push(ty.clone());
+        self.map.insert(ty.clone(), id);
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Type> {
+        self.types.get(id as usize)
+    }
+}
+
+impl Default for TypeInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[repr(C)]
+pub struct RuntimeCtx {
+    pub bump_ptr: *mut u8,
+    pub bump_end: *mut u8,
+    pub cpu_budget: i64,
+    pub mem_budget: i64,
+    pub track_budget: bool,
+    pub initial_budget: ExBudget,
+    pub arena: BumpArena,
+    pub bigints: Vec<BigInt>,
+    pub bytestrings: Vec<Vec<u8>>,
+    pub strings: Vec<String>,
+    pub datas: Vec<PlutusData>,
+    pub bls_g1s: Vec<BlsG1>,
+    pub bls_g2s: Vec<BlsG2>,
+    pub bls_mls: Vec<BlsMlResult>,
+    pub arrays: Vec<(u64, Vec<Val>)>,
+    pub values: Vec<PlutusValue>,
+    pub partial_builtins: Vec<PartialBuiltin>,
+    pub type_interner: TypeInterner,
+    pub const_table: Vec<Val>,
+    pub logs: Vec<String>,
+    pub error: Option<EvalError>,
+    const_slabs_len: usize,
+    const_next_slab_words: usize,
+    const_bump_ptr: *mut u8,
+    const_bump_end: *mut u8,
+    const_bytes_used: usize,
+    const_bigints_len: usize,
+    const_bytestrings_len: usize,
+    const_strings_len: usize,
+    const_datas_len: usize,
+    const_g1_len: usize,
+    const_g2_len: usize,
+    const_ml_len: usize,
+    const_arrays_len: usize,
+    const_values_len: usize,
+}
+
+impl RuntimeCtx {
+    pub fn new(budget: ExBudget, track_budget: bool, constants: &[Constant]) -> Self {
+        let mut arena = BumpArena::new();
+        let (bump_ptr, bump_end) = arena.alloc_slab(64 * 1024);
+        let mut ctx = Self {
+            bump_ptr,
+            bump_end,
+            cpu_budget: budget.cpu,
+            mem_budget: budget.mem,
+            track_budget,
+            initial_budget: budget,
+            arena,
+            bigints: Vec::new(),
+            bytestrings: Vec::new(),
+            strings: Vec::new(),
+            datas: Vec::new(),
+            bls_g1s: Vec::new(),
+            bls_g2s: Vec::new(),
+            bls_mls: Vec::new(),
+            arrays: Vec::new(),
+            values: Vec::new(),
+            partial_builtins: Vec::new(),
+            type_interner: TypeInterner::new(),
+            const_table: Vec::with_capacity(constants.len()),
+            logs: Vec::new(),
+            error: None,
+            const_slabs_len: 1,
+            const_next_slab_words: 16 * 1024,
+            const_bump_ptr: bump_ptr,
+            const_bump_end: bump_end,
+            const_bytes_used: 0,
+            const_bigints_len: 0,
+            const_bytestrings_len: 0,
+            const_strings_len: 0,
+            const_datas_len: 0,
+            const_g1_len: 0,
+            const_g2_len: 0,
+            const_ml_len: 0,
+            const_arrays_len: 0,
+            const_values_len: 0,
+        };
+        for c in constants {
+            let v = ctx.alloc_constant(c);
+            ctx.const_table.push(v);
+        }
+        ctx.const_slabs_len = ctx.arena.slabs.len();
+        ctx.const_next_slab_words = ctx.arena.next_slab_words;
+        ctx.const_bump_ptr = ctx.bump_ptr;
+        ctx.const_bump_end = ctx.bump_end;
+        ctx.const_bytes_used = ctx.arena.bytes_allocated(ctx.bump_ptr);
+        ctx.const_bigints_len = ctx.bigints.len();
+        ctx.const_bytestrings_len = ctx.bytestrings.len();
+        ctx.const_strings_len = ctx.strings.len();
+        ctx.const_datas_len = ctx.datas.len();
+        ctx.const_g1_len = ctx.bls_g1s.len();
+        ctx.const_g2_len = ctx.bls_g2s.len();
+        ctx.const_ml_len = ctx.bls_mls.len();
+        ctx.const_arrays_len = ctx.arrays.len();
+        ctx.const_values_len = ctx.values.len();
+        ctx
+    }
+
+    pub fn reset(&mut self, budget: ExBudget, track_budget: bool) {
+        self.arena.slabs.truncate(self.const_slabs_len);
+        self.arena.next_slab_words = self.const_next_slab_words;
+        self.bump_ptr = self.const_bump_ptr;
+        self.bump_end = self.const_bump_end;
+        self.bigints.truncate(self.const_bigints_len);
+        self.bytestrings.truncate(self.const_bytestrings_len);
+        self.strings.truncate(self.const_strings_len);
+        self.datas.truncate(self.const_datas_len);
+        self.bls_g1s.truncate(self.const_g1_len);
+        self.bls_g2s.truncate(self.const_g2_len);
+        self.bls_mls.truncate(self.const_ml_len);
+        self.arrays.truncate(self.const_arrays_len);
+        self.values.truncate(self.const_values_len);
+        self.partial_builtins.clear();
+        self.logs.clear();
+        self.error = None;
+        self.cpu_budget = budget.cpu;
+        self.mem_budget = budget.mem;
+        self.initial_budget = budget;
+        self.track_budget = track_budget;
+    }
+
+    pub fn arena_bytes_used(&self) -> usize {
+        self.arena
+            .bytes_allocated(self.bump_ptr)
+            .saturating_sub(self.const_bytes_used)
+    }
+
+    #[inline]
+    pub fn arena_alloc(&mut self, bytes: usize) -> *mut u8 {
+        let aligned = (bytes + 7) & !7;
+        let ptr = self.bump_ptr as usize;
+        let end = self.bump_end as usize;
+        if ptr + aligned <= end {
+            self.bump_ptr = (ptr + aligned) as *mut u8;
+            ptr as *mut u8
+        } else {
+            let (new_ptr, new_end) = self.arena.alloc_slab(aligned);
+            self.bump_ptr = unsafe { new_ptr.add(aligned) };
+            self.bump_end = new_end;
+            new_ptr
+        }
+    }
+
+    pub fn spent(&self) -> ExBudget {
+        ExBudget {
+            cpu: self.initial_budget.cpu - self.cpu_budget.max(0),
+            mem: self.initial_budget.mem - self.mem_budget.max(0),
+        }
+    }
+
+    fn alloc_pool_ref(&mut self, header: u64, pool_idx: u64) -> Val {
+        let ptr = self.arena_alloc(std::mem::size_of::<PoolRefObj>()) as *mut PoolRefObj;
+        unsafe {
+            ptr.write(PoolRefObj { header, pool_idx });
+        }
+        (ptr as u64) | TAG_HEAP
+    }
+
+    pub fn alloc_bigint(&mut self, n: BigInt) -> Val {
+        if let Some(small) = n.to_i64()
+            && (MIN_FIXNUM..=MAX_FIXNUM).contains(&small)
+        {
+            return encode_fixnum(small);
+        }
+        let idx = self.bigints.len() as u64;
+        self.bigints.push(n);
+        self.alloc_pool_ref(HEAP_BIGINT, idx)
+    }
+
+    pub fn alloc_bytestring(&mut self, bs: Vec<u8>) -> Val {
+        let idx = self.bytestrings.len() as u64;
+        self.bytestrings.push(bs);
+        self.alloc_pool_ref(HEAP_BYTESTRING, idx)
+    }
+
+    pub fn alloc_string(&mut self, s: String) -> Val {
+        let idx = self.strings.len() as u64;
+        self.strings.push(s);
+        self.alloc_pool_ref(HEAP_STRING, idx)
+    }
+
+    pub fn alloc_data(&mut self, d: PlutusData) -> Val {
+        let idx = self.datas.len() as u64;
+        self.datas.push(d);
+        self.alloc_pool_ref(HEAP_DATA, idx)
+    }
+
+    pub fn alloc_bls_g1(&mut self, g: BlsG1) -> Val {
+        let idx = self.bls_g1s.len() as u64;
+        self.bls_g1s.push(g);
+        self.alloc_pool_ref(HEAP_BLS_G1, idx)
+    }
+
+    pub fn alloc_bls_g2(&mut self, g: BlsG2) -> Val {
+        let idx = self.bls_g2s.len() as u64;
+        self.bls_g2s.push(g);
+        self.alloc_pool_ref(HEAP_BLS_G2, idx)
+    }
+
+    pub fn alloc_bls_ml(&mut self, m: BlsMlResult) -> Val {
+        let idx = self.bls_mls.len() as u64;
+        self.bls_mls.push(m);
+        self.alloc_pool_ref(HEAP_BLS_ML, idx)
+    }
+
+    pub fn alloc_array(&mut self, elem_ty_id: u64, items: Vec<Val>) -> Val {
+        let idx = self.arrays.len() as u64;
+        self.arrays.push((elem_ty_id, items));
+        self.alloc_pool_ref(HEAP_ARRAY, idx)
+    }
+
+    pub fn alloc_value(&mut self, v: PlutusValue) -> Val {
+        let idx = self.values.len() as u64;
+        self.values.push(v);
+        self.alloc_pool_ref(HEAP_VALUE, idx)
+    }
+
+    pub fn alloc_pair(&mut self, fst_ty: &Type, snd_ty: &Type, fst: Val, snd: Val) -> Val {
+        let fst_ty_id = self.type_interner.intern(fst_ty);
+        let snd_ty_id = self.type_interner.intern(snd_ty);
+        let ptr = self.arena_alloc(std::mem::size_of::<PairObj>()) as *mut PairObj;
+        unsafe {
+            ptr.write(PairObj {
+                header: HEAP_PAIR,
+                fst,
+                snd,
+                fst_ty_id,
+                snd_ty_id,
+            });
+        }
+        (ptr as u64) | TAG_HEAP
+    }
+
+    pub fn alloc_list_raw(&mut self, elem_ty_id: u64, head: *const ConsNode) -> Val {
+        let ptr = self.arena_alloc(std::mem::size_of::<ListObj>()) as *mut ListObj;
+        unsafe {
+            ptr.write(ListObj {
+                header: HEAP_LIST,
+                elem_ty_id,
+                head,
+            });
+        }
+        (ptr as u64) | TAG_HEAP
+    }
+
+    pub fn alloc_cons_node(&mut self, head: Val, next: *const ConsNode) -> *const ConsNode {
+        let ptr = self.arena_alloc(std::mem::size_of::<ConsNode>()) as *mut ConsNode;
+        unsafe {
+            ptr.write(ConsNode { head, next });
+        }
+        ptr as *const ConsNode
+    }
+
+    pub fn alloc_constant(&mut self, c: &Constant) -> Val {
+        match c {
+            Constant::Integer(n) => self.alloc_bigint(n.clone()),
+            Constant::ByteString(bs) => self.alloc_bytestring(bs.clone()),
+            Constant::String(s) => self.alloc_string(s.clone()),
+            Constant::Unit => VAL_UNIT,
+            Constant::Bool(b) => encode_bool(*b),
+            Constant::ProtoList(ty, items) => {
+                let elem_ty_id = self.type_interner.intern(ty);
+                let mut node: *const ConsNode = ptr::null();
+                for item in items.iter().rev() {
+                    let item_val = self.alloc_constant(item);
+                    node = self.alloc_cons_node(item_val, node);
+                }
+                self.alloc_list_raw(elem_ty_id, node)
+            }
+            Constant::ProtoPair(a, b, fst, snd) => {
+                let fst_v = self.alloc_constant(fst);
+                let snd_v = self.alloc_constant(snd);
+                self.alloc_pair(a, b, fst_v, snd_v)
+            }
+            Constant::Data(d) => self.alloc_data(d.clone()),
+            Constant::Bls12_381G1(g) => self.alloc_bls_g1(*g),
+            Constant::Bls12_381G2(g) => self.alloc_bls_g2(*g),
+            Constant::Bls12_381MlResult(m) => self.alloc_bls_ml(m.clone()),
+            Constant::Array(ty, items) => {
+                let elem_ty_id = self.type_interner.intern(ty);
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(self.alloc_constant(item));
+                }
+                self.alloc_array(elem_ty_id, vals)
+            }
+            Constant::Value(v) => self.alloc_value(v.clone()),
+        }
+    }
+
+    pub fn alloc_partial_builtin(&mut self, pb: PartialBuiltin) -> Val {
+        let idx = self.partial_builtins.len() as u64;
+        self.partial_builtins.push(pb);
+        self.alloc_pool_ref(HEAP_PARTIAL_BUILTIN, idx)
+    }
+
+    pub fn val_type(&self, v: Val) -> Option<Type> {
+        if (v & 1) == 0 {
+            return Some(Type::Integer);
+        }
+        match v {
+            VAL_UNIT => return Some(Type::Unit),
+            VAL_FALSE | VAL_TRUE => return Some(Type::Bool),
+            _ => {}
+        }
+        if (v & TAG_MASK) != TAG_HEAP {
+            return None;
+        }
+        let ptr = (v - TAG_HEAP) as *const u64;
+        let header = unsafe { *ptr };
+        match header {
+            HEAP_BIGINT => Some(Type::Integer),
+            HEAP_BYTESTRING => Some(Type::ByteString),
+            HEAP_STRING => Some(Type::String),
+            HEAP_DATA => Some(Type::Data),
+            HEAP_BLS_G1 => Some(Type::Bls12_381G1Element),
+            HEAP_BLS_G2 => Some(Type::Bls12_381G2Element),
+            HEAP_BLS_ML => Some(Type::Bls12_381MlResult),
+            HEAP_VALUE => Some(Type::Value),
+            HEAP_ARRAY => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                let elem_ty_id = self.arrays[obj.pool_idx as usize].0;
+                let elem = self.type_interner.get(elem_ty_id)?.clone();
+                Some(Type::Array(Box::new(elem)))
+            },
+            HEAP_PAIR => unsafe {
+                let p = &*(ptr as *const PairObj);
+                let a = self.type_interner.get(p.fst_ty_id)?.clone();
+                let b = self.type_interner.get(p.snd_ty_id)?.clone();
+                Some(Type::Pair(Box::new(a), Box::new(b)))
+            },
+            HEAP_LIST => unsafe {
+                let l = &*(ptr as *const ListObj);
+                let elem = self.type_interner.get(l.elem_ty_id)?.clone();
+                Some(Type::List(Box::new(elem)))
+            },
+            _ => None,
+        }
+    }
+
+    pub fn val_to_constant(&self, v: Val) -> Result<Constant, EvalError> {
+        if (v & 1) == 0 {
+            return Ok(Constant::Integer(BigInt::from(decode_fixnum_unchecked(v))));
+        }
+        match v {
+            VAL_UNIT => return Ok(Constant::Unit),
+            VAL_FALSE => return Ok(Constant::Bool(false)),
+            VAL_TRUE => return Ok(Constant::Bool(true)),
+            _ => {}
+        }
+        if (v & TAG_MASK) != TAG_HEAP {
+            return Err(EvalError::TypeError("expected constant value".into()));
+        }
+        let ptr = (v - TAG_HEAP) as *const u64;
+        let header = unsafe { *ptr };
+        match header {
+            HEAP_BIGINT => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Integer(
+                    self.bigints[obj.pool_idx as usize].clone(),
+                ))
+            },
+            HEAP_BYTESTRING => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::ByteString(
+                    self.bytestrings[obj.pool_idx as usize].clone(),
+                ))
+            },
+            HEAP_STRING => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::String(
+                    self.strings[obj.pool_idx as usize].clone(),
+                ))
+            },
+            HEAP_DATA => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Data(self.datas[obj.pool_idx as usize].clone()))
+            },
+            HEAP_BLS_G1 => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Bls12_381G1(self.bls_g1s[obj.pool_idx as usize]))
+            },
+            HEAP_BLS_G2 => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Bls12_381G2(self.bls_g2s[obj.pool_idx as usize]))
+            },
+            HEAP_BLS_ML => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Bls12_381MlResult(
+                    self.bls_mls[obj.pool_idx as usize].clone(),
+                ))
+            },
+            HEAP_VALUE => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                Ok(Constant::Value(
+                    self.values[obj.pool_idx as usize].clone(),
+                ))
+            },
+            HEAP_ARRAY => unsafe {
+                let obj = &*(ptr as *const PoolRefObj);
+                let (elem_ty_id, items) = &self.arrays[obj.pool_idx as usize];
+                let elem_ty = self.type_interner.get(*elem_ty_id).unwrap().clone();
+                let mut out = Vec::with_capacity(items.len());
+                for &item in items {
+                    out.push(self.val_to_constant(item)?);
+                }
+                Ok(Constant::Array(elem_ty, out))
+            },
+            HEAP_PAIR => unsafe {
+                let p = &*(ptr as *const PairObj);
+                let a = self.type_interner.get(p.fst_ty_id).unwrap().clone();
+                let b = self.type_interner.get(p.snd_ty_id).unwrap().clone();
+                let fst = self.val_to_constant(p.fst)?;
+                let snd = self.val_to_constant(p.snd)?;
+                Ok(Constant::ProtoPair(a, b, Box::new(fst), Box::new(snd)))
+            },
+            HEAP_LIST => unsafe {
+                let l = &*(ptr as *const ListObj);
+                let elem_ty = self.type_interner.get(l.elem_ty_id).unwrap().clone();
+                let mut items = Vec::new();
+                let mut cur = l.head;
+                while !cur.is_null() {
+                    let node = &*cur;
+                    items.push(self.val_to_constant(node.head)?);
+                    cur = node.next;
+                }
+                Ok(Constant::ProtoList(elem_ty, items))
+            },
+            _ => Err(EvalError::TypeError("expected constant value".into())),
+        }
+    }
+
+    pub fn val_to_term_with<F>(&self, v: Val, custom_discharge: &F) -> Result<Term, EvalError>
+    where
+        F: Fn(&Self, Val) -> Option<Result<Term, EvalError>>,
+    {
+        if v == VAL_ERR {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or(EvalError::ExplicitError));
+        }
+        if let Some(res) = custom_discharge(self, v) {
+            return res;
+        }
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            let header = unsafe { *ptr };
+            match header {
+                HEAP_CONSTR => unsafe {
+                    let c = &*(ptr as *const ConstrObj);
+                    let fields_ptr = (ptr as *const u8).add(CONSTR_HEADER_SIZE) as *const Val;
+                    let slice = std::slice::from_raw_parts(fields_ptr, c.fields_len as usize);
+                    let mut out_fields = Vec::with_capacity(slice.len());
+                    for &f in slice {
+                        out_fields.push(self.val_to_term_with(f, custom_discharge)?);
+                    }
+                    return Ok(Term::Constr {
+                        tag: c.ctor_tag,
+                        fields: out_fields,
+                    });
+                },
+                HEAP_PARTIAL_BUILTIN => unsafe {
+                    let obj = &*(ptr as *const PoolRefObj);
+                    let pb = &self.partial_builtins[obj.pool_idx as usize];
+                    let mut t = Term::Builtin(pb.builtin);
+                    let applied_forces = pb
+                        .builtin
+                        .force_count()
+                        .saturating_sub(pb.forces_remaining);
+                    for _ in 0..applied_forces {
+                        t = Term::Force(Box::new(t));
+                    }
+                    for &a in &pb.args {
+                        t = Term::Apply(
+                            Box::new(t),
+                            Box::new(self.val_to_term_with(a, custom_discharge)?),
+                        );
+                    }
+                    return Ok(t);
+                },
+                _ => {}
+            }
+        }
+        Ok(Term::Constant(self.val_to_constant(v)?))
+    }
+
+    pub fn val_to_output(&self, v: Val) -> Result<OutputValue, EvalError> {
+        if v == VAL_ERR {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or(EvalError::ExplicitError));
+        }
+        if (v & 1) == 0 || v == VAL_UNIT || v == VAL_FALSE || v == VAL_TRUE {
+            return Ok(OutputValue::Constant(self.val_to_constant(v)?));
+        }
+        match v & TAG_MASK {
+            TAG_CLOSURE => Ok(OutputValue::Closure),
+            TAG_DELAY => Ok(OutputValue::Delay),
+            TAG_HEAP => {
+                let ptr = (v - TAG_HEAP) as *const u64;
+                let header = unsafe { *ptr };
+                match header {
+                    HEAP_CONSTR => unsafe {
+                        let c = &*(ptr as *const ConstrObj);
+                        let fields_ptr = (ptr as *const u8).add(CONSTR_HEADER_SIZE) as *const Val;
+                        let slice = std::slice::from_raw_parts(fields_ptr, c.fields_len as usize);
+                        let mut out_fields = Vec::with_capacity(slice.len());
+                        for &f in slice {
+                            out_fields.push(self.val_to_output(f)?);
+                        }
+                        Ok(OutputValue::Constr(c.ctor_tag, out_fields))
+                    },
+                    HEAP_PARTIAL_BUILTIN => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        let pb = &self.partial_builtins[obj.pool_idx as usize];
+                        Ok(OutputValue::Builtin(pb.builtin))
+                    },
+                    _ => Ok(OutputValue::Constant(self.val_to_constant(v)?)),
+                }
+            }
+            _ => Err(EvalError::TypeError("corrupt tagged value".into())),
+        }
+    }
+
+    pub fn set_error(&mut self, err: EvalError) -> Val {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+        VAL_ERR
+    }
+
+    fn as_bigint(&self, v: Val) -> Result<BigInt, EvalError> {
+        if (v & 1) == 0 {
+            return Ok(BigInt::from(decode_fixnum_unchecked(v)));
+        }
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_BIGINT {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(self.bigints[obj.pool_idx as usize].clone());
+            }
+        }
+        Err(EvalError::TypeError("expected integer".into()))
+    }
+
+    fn as_bytestring(&self, v: Val) -> Result<&[u8], EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_BYTESTRING {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(&self.bytestrings[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected bytestring".into()))
+    }
+
+    fn as_string(&self, v: Val) -> Result<&str, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_STRING {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(&self.strings[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected string".into()))
+    }
+
+    fn as_data(&self, v: Val) -> Result<&PlutusData, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_DATA {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(&self.datas[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected data".into()))
+    }
+
+    fn as_pair(&self, v: Val) -> Result<(Val, Val), EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_PAIR {
+                let p = unsafe { &*(ptr as *const PairObj) };
+                return Ok((p.fst, p.snd));
+            }
+        }
+        Err(EvalError::TypeError("expected pair".into()))
+    }
+
+    fn as_list(&self, v: Val) -> Result<(u64, *const ConsNode), EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_LIST {
+                let l = unsafe { &*(ptr as *const ListObj) };
+                return Ok((l.elem_ty_id, l.head));
+            }
+        }
+        Err(EvalError::TypeError("expected list".into()))
+    }
+
+    fn as_bool(&self, v: Val) -> Result<bool, EvalError> {
+        match v {
+            VAL_TRUE => Ok(true),
+            VAL_FALSE => Ok(false),
+            _ => Err(EvalError::TypeError("expected bool".into())),
+        }
+    }
+
+    fn as_unit(&self, v: Val) -> Result<(), EvalError> {
+        if v == VAL_UNIT {
+            Ok(())
+        } else {
+            Err(EvalError::TypeError("expected unit".into()))
+        }
+    }
+
+    fn as_g1(&self, v: Val) -> Result<BlsG1, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_BLS_G1 {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(self.bls_g1s[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected bls12_381_G1_element".into()))
+    }
+
+    fn as_g2(&self, v: Val) -> Result<BlsG2, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_BLS_G2 {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(self.bls_g2s[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected bls12_381_G2_element".into()))
+    }
+
+    fn as_ml(&self, v: Val) -> Result<&BlsMlResult, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_BLS_ML {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(&self.bls_mls[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected bls12_381_mlresult".into()))
+    }
+
+    fn as_array(&self, v: Val) -> Result<(u64, &[Val]), EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_ARRAY {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                let (ty_id, ref vec) = self.arrays[obj.pool_idx as usize];
+                return Ok((ty_id, vec.as_slice()));
+            }
+        }
+        Err(EvalError::TypeError("expected array".into()))
+    }
+
+    fn as_value(&self, v: Val) -> Result<&PlutusValue, EvalError> {
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_VALUE {
+                let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                return Ok(&self.values[obj.pool_idx as usize]);
+            }
+        }
+        Err(EvalError::TypeError("expected value".into()))
+    }
+
+    pub fn eval_builtin_slice(&mut self, b: Builtin, args: &[Val]) -> Val {
+        match self.eval_builtin_inner(b, args) {
+            Ok(v) => v,
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn eval_builtin_inner(&mut self, b: Builtin, args: &[Val]) -> Result<Val, EvalError> {
+        // Fast path for fixnum arithmetic when called via slow-path (e.g. partial application).
+        match b {
+            Builtin::AddInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    if let Some(sum) = a.checked_add(b)
+                        && (MIN_FIXNUM..=MAX_FIXNUM).contains(&sum)
+                    {
+                        return Ok(encode_fixnum(sum));
+                    }
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(self.alloc_bigint(a + b))
+            }
+            Builtin::SubtractInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    if let Some(diff) = a.checked_sub(b)
+                        && (MIN_FIXNUM..=MAX_FIXNUM).contains(&diff)
+                    {
+                        return Ok(encode_fixnum(diff));
+                    }
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(self.alloc_bigint(a - b))
+            }
+            Builtin::MultiplyInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    if let Some(prod) = a.checked_mul(b)
+                        && (MIN_FIXNUM..=MAX_FIXNUM).contains(&prod)
+                    {
+                        return Ok(encode_fixnum(prod));
+                    }
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(self.alloc_bigint(a * b))
+            }
+            Builtin::DivideInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    let q = builtins::i64_div_floor(a, b)?;
+                    return Ok(self.alloc_bigint(BigInt::from(q)));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                let (q, _) = builtins::div_mod_floor(&a, &b)?;
+                Ok(self.alloc_bigint(q))
+            }
+            Builtin::QuotientInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    if b == 0 {
+                        return Err(EvalError::BuiltinError("division by zero".into()));
+                    }
+                    return Ok(self.alloc_bigint(BigInt::from(a / b)));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                let (q, _) = builtins::quot_rem_trunc(&a, &b)?;
+                Ok(self.alloc_bigint(q))
+            }
+            Builtin::RemainderInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    if b == 0 {
+                        return Err(EvalError::BuiltinError("division by zero".into()));
+                    }
+                    return Ok(encode_fixnum(a % b));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                let (_, r) = builtins::quot_rem_trunc(&a, &b)?;
+                Ok(self.alloc_bigint(r))
+            }
+            Builtin::ModInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    let a = decode_fixnum_unchecked(args[0]);
+                    let b = decode_fixnum_unchecked(args[1]);
+                    let r = builtins::i64_mod_floor(a, b)?;
+                    return Ok(encode_fixnum(r));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                let (_, r) = builtins::div_mod_floor(&a, &b)?;
+                Ok(self.alloc_bigint(r))
+            }
+            Builtin::EqualsInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    return Ok(encode_bool(args[0] == args[1]));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::LessThanInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    return Ok(encode_bool((args[0] as i64) < (args[1] as i64)));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(encode_bool(a < b))
+            }
+            Builtin::LessThanEqualsInteger => {
+                if ((args[0] | args[1]) & 1) == 0 {
+                    return Ok(encode_bool((args[0] as i64) <= (args[1] as i64)));
+                }
+                let a = self.as_bigint(args[0])?;
+                let b = self.as_bigint(args[1])?;
+                Ok(encode_bool(a <= b))
+            }
+            Builtin::AppendByteString => {
+                let mut out = self.as_bytestring(args[0])?.to_vec();
+                out.extend_from_slice(self.as_bytestring(args[1])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ConsByteString => {
+                let byte = self.as_bigint(args[0])?;
+                let bs = self.as_bytestring(args[1])?;
+                let out = builtins::cons_bytestring(&byte, bs)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::SliceByteString => {
+                let start = self.as_bigint(args[0])?;
+                let len = self.as_bigint(args[1])?;
+                let bs = self.as_bytestring(args[2])?;
+                let out = builtins::slice_bytestring(&start, &len, bs);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::LengthOfByteString => {
+                let bs = self.as_bytestring(args[0])?;
+                Ok(self.alloc_bigint(BigInt::from(bs.len())))
+            }
+            Builtin::IndexByteString => {
+                let bs = self.as_bytestring(args[0])?;
+                let idx = self.as_bigint(args[1])?;
+                let byte = builtins::index_bytestring(bs, &idx)?;
+                Ok(encode_fixnum(byte as i64))
+            }
+            Builtin::EqualsByteString => {
+                let a = self.as_bytestring(args[0])?;
+                let b = self.as_bytestring(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::LessThanByteString => {
+                let a = self.as_bytestring(args[0])?;
+                let b = self.as_bytestring(args[1])?;
+                Ok(encode_bool(a < b))
+            }
+            Builtin::LessThanEqualsByteString => {
+                let a = self.as_bytestring(args[0])?;
+                let b = self.as_bytestring(args[1])?;
+                Ok(encode_bool(a <= b))
+            }
+            Builtin::Sha2_256 => {
+                let out = builtins::sha2_256(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::Sha3_256 => {
+                let out = builtins::sha3_256(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::Blake2b_256 => {
+                let out = builtins::blake2b_256(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::VerifyEd25519Signature => {
+                let vk = self.as_bytestring(args[0])?;
+                let msg = self.as_bytestring(args[1])?;
+                let sig = self.as_bytestring(args[2])?;
+                let ok = builtins::verify_ed25519_signature(vk, msg, sig)?;
+                Ok(encode_bool(ok))
+            }
+            Builtin::AppendString => {
+                let mut out = self.as_string(args[0])?.to_owned();
+                out.push_str(self.as_string(args[1])?);
+                Ok(self.alloc_string(out))
+            }
+            Builtin::EqualsString => {
+                let a = self.as_string(args[0])?;
+                let b = self.as_string(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::EncodeUtf8 => {
+                let bs = self.as_string(args[0])?.as_bytes().to_vec();
+                Ok(self.alloc_bytestring(bs))
+            }
+            Builtin::DecodeUtf8 => {
+                let s = builtins::decode_utf8(self.as_bytestring(args[0])?)?;
+                Ok(self.alloc_string(s))
+            }
+            Builtin::IfThenElse => {
+                let cond = self.as_bool(args[0])?;
+                Ok(if cond { args[1] } else { args[2] })
+            }
+            Builtin::ChooseUnit => {
+                self.as_unit(args[0])?;
+                Ok(args[1])
+            }
+            Builtin::Trace => {
+                let msg = self.as_string(args[0])?.to_owned();
+                self.logs.push(msg);
+                Ok(args[1])
+            }
+            Builtin::FstPair => {
+                let (fst, _) = self.as_pair(args[0])?;
+                Ok(fst)
+            }
+            Builtin::SndPair => {
+                let (_, snd) = self.as_pair(args[0])?;
+                Ok(snd)
+            }
+            Builtin::ChooseList => {
+                let (_, head) = self.as_list(args[0])?;
+                Ok(if head.is_null() { args[1] } else { args[2] })
+            }
+            Builtin::MkCons => {
+                let item = args[0];
+                let (elem_ty_id, head) = self.as_list(args[1])?;
+                let item_ty = self
+                    .val_type(item)
+                    .ok_or_else(|| EvalError::TypeError("mkCons item must be a constant".into()))?;
+                let expected_ty = self.type_interner.get(elem_ty_id).unwrap();
+                if &item_ty != expected_ty {
+                    return Err(EvalError::TypeError(format!(
+                        "mkCons element type mismatch: expected {expected_ty}, got {item_ty}"
+                    )));
+                }
+                let node = self.alloc_cons_node(item, head);
+                Ok(self.alloc_list_raw(elem_ty_id, node))
+            }
+            Builtin::HeadList => {
+                let (_, head) = self.as_list(args[0])?;
+                if head.is_null() {
+                    return Err(EvalError::BuiltinError("headList on empty list".into()));
+                }
+                Ok(unsafe { (*head).head })
+            }
+            Builtin::TailList => {
+                let (elem_ty_id, head) = self.as_list(args[0])?;
+                if head.is_null() {
+                    return Err(EvalError::BuiltinError("tailList on empty list".into()));
+                }
+                let next = unsafe { (*head).next };
+                Ok(self.alloc_list_raw(elem_ty_id, next))
+            }
+            Builtin::NullList => {
+                let (_, head) = self.as_list(args[0])?;
+                Ok(encode_bool(head.is_null()))
+            }
+            Builtin::ChooseData => {
+                let d = self.as_data(args[0])?;
+                Ok(match d {
+                    PlutusData::Constr(_, _) => args[1],
+                    PlutusData::Map(_) => args[2],
+                    PlutusData::List(_) => args[3],
+                    PlutusData::Integer(_) => args[4],
+                    PlutusData::Bytes(_) => args[5],
+                })
+            }
+            Builtin::ConstrData => {
+                let tag_big = self.as_bigint(args[0])?;
+                let tag: u64 = (&tag_big).try_into().map_err(|_| {
+                    EvalError::BuiltinError(format!("constrData negative or huge tag: {tag_big}"))
+                })?;
+                let (elem_ty_id, mut cur) = self.as_list(args[1])?;
+                let data_ty_id = self.type_interner.intern(&Type::Data);
+                if elem_ty_id != data_ty_id {
+                    return Err(EvalError::TypeError("constrData expects list of data".into()));
+                }
+                let mut fields = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    fields.push(self.as_data(node.head)?.clone());
+                    cur = node.next;
+                }
+                Ok(self.alloc_data(PlutusData::Constr(tag, fields)))
+            }
+            Builtin::MapData => {
+                let (elem_ty_id, mut cur) = self.as_list(args[0])?;
+                let pair_data_ty = Type::Pair(Box::new(Type::Data), Box::new(Type::Data));
+                let expected_id = self.type_interner.intern(&pair_data_ty);
+                if elem_ty_id != expected_id {
+                    return Err(EvalError::TypeError(
+                        "mapData expects list of (pair data data)".into(),
+                    ));
+                }
+                let mut entries = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    let (k, v) = self.as_pair(node.head)?;
+                    entries.push((self.as_data(k)?.clone(), self.as_data(v)?.clone()));
+                    cur = node.next;
+                }
+                Ok(self.alloc_data(PlutusData::Map(entries)))
+            }
+            Builtin::ListData => {
+                let (elem_ty_id, mut cur) = self.as_list(args[0])?;
+                let data_ty_id = self.type_interner.intern(&Type::Data);
+                if elem_ty_id != data_ty_id {
+                    return Err(EvalError::TypeError("listData expects list of data".into()));
+                }
+                let mut items = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    items.push(self.as_data(node.head)?.clone());
+                    cur = node.next;
+                }
+                Ok(self.alloc_data(PlutusData::List(items)))
+            }
+            Builtin::IData => {
+                let n = self.as_bigint(args[0])?;
+                Ok(self.alloc_data(PlutusData::Integer(n)))
+            }
+            Builtin::BData => {
+                let bs = self.as_bytestring(args[0])?.to_vec();
+                Ok(self.alloc_data(PlutusData::Bytes(bs)))
+            }
+            Builtin::UnConstrData => {
+                let (tag, fields) = match self.as_data(args[0])? {
+                    PlutusData::Constr(t, f) => (*t, f.clone()),
+                    _ => return Err(EvalError::BuiltinError("unConstrData on non-Constr".into())),
+                };
+                let tag_val = self.alloc_bigint(BigInt::from(tag));
+                let data_ty_id = self.type_interner.intern(&Type::Data);
+                let mut node: *const ConsNode = ptr::null();
+                for f in fields.into_iter().rev() {
+                    let dv = self.alloc_data(f);
+                    node = self.alloc_cons_node(dv, node);
+                }
+                let list_val = self.alloc_list_raw(data_ty_id, node);
+                let list_data_ty = Type::List(Box::new(Type::Data));
+                Ok(self.alloc_pair(&Type::Integer, &list_data_ty, tag_val, list_val))
+            }
+            Builtin::UnMapData => {
+                let entries = match self.as_data(args[0])? {
+                    PlutusData::Map(e) => e.clone(),
+                    _ => return Err(EvalError::BuiltinError("unMapData on non-Map".into())),
+                };
+                let pair_ty = Type::Pair(Box::new(Type::Data), Box::new(Type::Data));
+                let pair_ty_id = self.type_interner.intern(&pair_ty);
+                let mut node: *const ConsNode = ptr::null();
+                for (k, v) in entries.into_iter().rev() {
+                    let kv = self.alloc_data(k);
+                    let vv = self.alloc_data(v);
+                    let pv = self.alloc_pair(&Type::Data, &Type::Data, kv, vv);
+                    node = self.alloc_cons_node(pv, node);
+                }
+                Ok(self.alloc_list_raw(pair_ty_id, node))
+            }
+            Builtin::UnListData => {
+                let items = match self.as_data(args[0])? {
+                    PlutusData::List(items) => items.clone(),
+                    _ => return Err(EvalError::BuiltinError("unListData on non-List".into())),
+                };
+                let data_ty_id = self.type_interner.intern(&Type::Data);
+                let mut node: *const ConsNode = ptr::null();
+                for item in items.into_iter().rev() {
+                    let dv = self.alloc_data(item);
+                    node = self.alloc_cons_node(dv, node);
+                }
+                Ok(self.alloc_list_raw(data_ty_id, node))
+            }
+            Builtin::UnIData => {
+                let n = match self.as_data(args[0])? {
+                    PlutusData::Integer(n) => n.clone(),
+                    _ => return Err(EvalError::BuiltinError("unIData on non-Integer".into())),
+                };
+                Ok(self.alloc_bigint(n))
+            }
+            Builtin::UnBData => {
+                let bs = match self.as_data(args[0])? {
+                    PlutusData::Bytes(b) => b.clone(),
+                    _ => return Err(EvalError::BuiltinError("unBData on non-Bytes".into())),
+                };
+                Ok(self.alloc_bytestring(bs))
+            }
+            Builtin::EqualsData => {
+                let a = self.as_data(args[0])?;
+                let b = self.as_data(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::MkPairData => {
+                self.as_data(args[0])?;
+                self.as_data(args[1])?;
+                Ok(self.alloc_pair(&Type::Data, &Type::Data, args[0], args[1]))
+            }
+            Builtin::MkNilData => {
+                self.as_unit(args[0])?;
+                let data_ty_id = self.type_interner.intern(&Type::Data);
+                Ok(self.alloc_list_raw(data_ty_id, ptr::null()))
+            }
+            Builtin::MkNilPairData => {
+                self.as_unit(args[0])?;
+                let pair_ty = Type::Pair(Box::new(Type::Data), Box::new(Type::Data));
+                let pair_ty_id = self.type_interner.intern(&pair_ty);
+                Ok(self.alloc_list_raw(pair_ty_id, ptr::null()))
+            }
+            Builtin::SerialiseData => {
+                let out = builtins::serialise_data(self.as_data(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::VerifyEcdsaSecp256k1Signature => {
+                let vk = self.as_bytestring(args[0])?;
+                let msg = self.as_bytestring(args[1])?;
+                let sig = self.as_bytestring(args[2])?;
+                let ok = builtins::verify_ecdsa_secp256k1_signature(vk, msg, sig)?;
+                Ok(encode_bool(ok))
+            }
+            Builtin::VerifySchnorrSecp256k1Signature => {
+                let vk = self.as_bytestring(args[0])?;
+                let msg = self.as_bytestring(args[1])?;
+                let sig = self.as_bytestring(args[2])?;
+                let ok = builtins::verify_schnorr_secp256k1_signature(vk, msg, sig)?;
+                Ok(encode_bool(ok))
+            }
+            Builtin::Bls12_381_G1_add => {
+                let a = self.as_g1(args[0])?;
+                let b = self.as_g1(args[1])?;
+                Ok(self.alloc_bls_g1(builtins::bls_g1_add(&a, &b)))
+            }
+            Builtin::Bls12_381_G1_neg => {
+                let a = self.as_g1(args[0])?;
+                Ok(self.alloc_bls_g1(builtins::bls_g1_neg(&a)))
+            }
+            Builtin::Bls12_381_G1_scalarMul => {
+                let s = self.as_bigint(args[0])?;
+                let p = self.as_g1(args[1])?;
+                Ok(self.alloc_bls_g1(builtins::bls_g1_scalar_mul(&s, &p)?))
+            }
+            Builtin::Bls12_381_G1_equal => {
+                let a = self.as_g1(args[0])?;
+                let b = self.as_g1(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::Bls12_381_G1_compress => {
+                let a = self.as_g1(args[0])?;
+                Ok(self.alloc_bytestring(a.compress().to_vec()))
+            }
+            Builtin::Bls12_381_G1_uncompress => {
+                let bs = self.as_bytestring(args[0])?;
+                let g1 = BlsG1::from_compressed(bs).map_err(EvalError::BuiltinError)?;
+                Ok(self.alloc_bls_g1(g1))
+            }
+            Builtin::Bls12_381_G1_hashToGroup => {
+                let msg = self.as_bytestring(args[0])?;
+                let dst = self.as_bytestring(args[1])?;
+                Ok(self.alloc_bls_g1(builtins::bls_g1_hash_to_group(msg, dst)?))
+            }
+            Builtin::Bls12_381_G2_add => {
+                let a = self.as_g2(args[0])?;
+                let b = self.as_g2(args[1])?;
+                Ok(self.alloc_bls_g2(builtins::bls_g2_add(&a, &b)))
+            }
+            Builtin::Bls12_381_G2_neg => {
+                let a = self.as_g2(args[0])?;
+                Ok(self.alloc_bls_g2(builtins::bls_g2_neg(&a)))
+            }
+            Builtin::Bls12_381_G2_scalarMul => {
+                let s = self.as_bigint(args[0])?;
+                let p = self.as_g2(args[1])?;
+                Ok(self.alloc_bls_g2(builtins::bls_g2_scalar_mul(&s, &p)?))
+            }
+            Builtin::Bls12_381_G2_equal => {
+                let a = self.as_g2(args[0])?;
+                let b = self.as_g2(args[1])?;
+                Ok(encode_bool(a == b))
+            }
+            Builtin::Bls12_381_G2_compress => {
+                let a = self.as_g2(args[0])?;
+                Ok(self.alloc_bytestring(a.compress().to_vec()))
+            }
+            Builtin::Bls12_381_G2_uncompress => {
+                let bs = self.as_bytestring(args[0])?;
+                let g2 = BlsG2::from_compressed(bs).map_err(EvalError::BuiltinError)?;
+                Ok(self.alloc_bls_g2(g2))
+            }
+            Builtin::Bls12_381_G2_hashToGroup => {
+                let msg = self.as_bytestring(args[0])?;
+                let dst = self.as_bytestring(args[1])?;
+                Ok(self.alloc_bls_g2(builtins::bls_g2_hash_to_group(msg, dst)?))
+            }
+            Builtin::Bls12_381_millerLoop => {
+                let p = self.as_g1(args[0])?;
+                let q = self.as_g2(args[1])?;
+                Ok(self.alloc_bls_ml(builtins::bls_miller_loop(&p, &q)))
+            }
+            Builtin::Bls12_381_mulMlResult => {
+                let a = self.as_ml(args[0])?;
+                let b = self.as_ml(args[1])?;
+                Ok(self.alloc_bls_ml(builtins::bls_mul_ml_result(a, b)))
+            }
+            Builtin::Bls12_381_finalVerify => {
+                let a = self.as_ml(args[0])?;
+                let b = self.as_ml(args[1])?;
+                Ok(encode_bool(builtins::bls_final_verify(a, b)))
+            }
+            Builtin::Keccak_256 => {
+                let out = builtins::keccak_256(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::Blake2b_224 => {
+                let out = builtins::blake2b_224(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::IntegerToByteString => {
+                let be = self.as_bool(args[0])?;
+                let len = self.as_bigint(args[1])?;
+                let n = self.as_bigint(args[2])?;
+                let out = builtins::integer_to_bytestring(be, &len, &n)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ByteStringToInteger => {
+                let be = self.as_bool(args[0])?;
+                let bs = self.as_bytestring(args[1])?;
+                Ok(self.alloc_bigint(builtins::bytestring_to_integer(be, bs)))
+            }
+            Builtin::AndByteString => {
+                let pad = self.as_bool(args[0])?;
+                let a = self.as_bytestring(args[1])?;
+                let b = self.as_bytestring(args[2])?;
+                let out = builtins::binary_bitwise(0, pad, a, b);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::OrByteString => {
+                let pad = self.as_bool(args[0])?;
+                let a = self.as_bytestring(args[1])?;
+                let b = self.as_bytestring(args[2])?;
+                let out = builtins::binary_bitwise(1, pad, a, b);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::XorByteString => {
+                let pad = self.as_bool(args[0])?;
+                let a = self.as_bytestring(args[1])?;
+                let b = self.as_bytestring(args[2])?;
+                let out = builtins::binary_bitwise(2, pad, a, b);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ComplementByteString => {
+                let out = builtins::complement_bytestring(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ReadBit => {
+                let bs = self.as_bytestring(args[0])?;
+                let idx = self.as_bigint(args[1])?;
+                Ok(encode_bool(builtins::read_bit(bs, &idx)?))
+            }
+            Builtin::WriteBits => {
+                let int_ty_id = self.type_interner.intern(&Type::Integer);
+                let (elem_ty_id, mut cur) = self.as_list(args[1])?;
+                if elem_ty_id != int_ty_id {
+                    return Err(EvalError::TypeError("writeBits expects (list integer)".into()));
+                }
+                let bit = self.as_bool(args[2])?;
+                let mut indices = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    indices.push(self.as_bigint(node.head)?);
+                    cur = node.next;
+                }
+                let bs = self.as_bytestring(args[0])?;
+                let out = builtins::write_bits(bs, &indices, bit)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ReplicateByte => {
+                let len = self.as_bigint(args[0])?;
+                let byte = self.as_bigint(args[1])?;
+                let out = builtins::replicate_byte(&len, &byte)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ShiftByteString => {
+                let bs = self.as_bytestring(args[0])?;
+                let shift = self.as_bigint(args[1])?;
+                let out = builtins::shift_bytestring(bs, &shift)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::RotateByteString => {
+                let bs = self.as_bytestring(args[0])?;
+                let rot = self.as_bigint(args[1])?;
+                let out = builtins::rotate_bytestring(bs, &rot)?;
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::CountSetBits => {
+                let bs = self.as_bytestring(args[0])?;
+                Ok(self.alloc_bigint(BigInt::from(builtins::count_set_bits(bs))))
+            }
+            Builtin::FindFirstSetBit => {
+                let bs = self.as_bytestring(args[0])?;
+                Ok(encode_fixnum(builtins::find_first_set_bit(bs)))
+            }
+            Builtin::Ripemd_160 => {
+                let out = builtins::ripemd_160(self.as_bytestring(args[0])?);
+                Ok(self.alloc_bytestring(out))
+            }
+            Builtin::ExpModInteger => {
+                let b = self.as_bigint(args[0])?;
+                let e = self.as_bigint(args[1])?;
+                let m = self.as_bigint(args[2])?;
+                Ok(self.alloc_bigint(builtins::exp_mod_integer(&b, &e, &m)?))
+            }
+            Builtin::DropList => {
+                let n = self.as_bigint(args[0])?;
+                let (elem_ty_id, mut cur) = self.as_list(args[1])?;
+                if n > BigInt::from(0u8) {
+                    let count: usize = (&n).try_into().unwrap_or(usize::MAX);
+                    let mut dropped = 0usize;
+                    while dropped < count && !cur.is_null() {
+                        cur = unsafe { (*cur).next };
+                        dropped += 1;
+                    }
+                }
+                Ok(self.alloc_list_raw(elem_ty_id, cur))
+            }
+            Builtin::LengthOfArray => {
+                let (_, items) = self.as_array(args[0])?;
+                Ok(self.alloc_bigint(BigInt::from(items.len())))
+            }
+            Builtin::ListToArray => {
+                let (elem_ty_id, mut cur) = self.as_list(args[0])?;
+                let mut items = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    items.push(node.head);
+                    cur = node.next;
+                }
+                Ok(self.alloc_array(elem_ty_id, items))
+            }
+            Builtin::IndexArray => {
+                let (_, items) = self.as_array(args[0])?;
+                let idx = self.as_bigint(args[1])?;
+                let i = idx.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("indexArray: index out of Int bounds".into())
+                })?;
+                if i < 0 || (i as usize) >= items.len() {
+                    return Err(EvalError::BuiltinError(format!(
+                        "indexArray: index {i} out of bounds (len {})",
+                        items.len()
+                    )));
+                }
+                Ok(items[i as usize])
+            }
+            Builtin::Bls12_381_G1_multiScalarMul => {
+                let (sty, mut scur) = self.as_list(args[0])?;
+                let (pty, mut pcur) = self.as_list(args[1])?;
+                if sty != self.type_interner.intern(&Type::Integer) {
+                    return Err(EvalError::TypeError("multiScalarMul expects list of integers".into()));
+                }
+                if pty != self.type_interner.intern(&Type::Bls12_381G1Element) {
+                    return Err(EvalError::TypeError("multiScalarMul expects list of G1 elements".into()));
+                }
+                let mut scalars = Vec::new();
+                while !scur.is_null() {
+                    let node = unsafe { &*scur };
+                    scalars.push(self.as_bigint(node.head)?);
+                    scur = node.next;
+                }
+                let mut points = Vec::new();
+                while !pcur.is_null() {
+                    let node = unsafe { &*pcur };
+                    points.push(self.as_g1(node.head)?);
+                    pcur = node.next;
+                }
+                Ok(self.alloc_bls_g1(builtins::bls_g1_msm(&scalars, &points)?))
+            }
+            Builtin::Bls12_381_G2_multiScalarMul => {
+                let (sty, mut scur) = self.as_list(args[0])?;
+                let (pty, mut pcur) = self.as_list(args[1])?;
+                if sty != self.type_interner.intern(&Type::Integer) {
+                    return Err(EvalError::TypeError("multiScalarMul expects list of integers".into()));
+                }
+                if pty != self.type_interner.intern(&Type::Bls12_381G2Element) {
+                    return Err(EvalError::TypeError("multiScalarMul expects list of G2 elements".into()));
+                }
+                let mut scalars = Vec::new();
+                while !scur.is_null() {
+                    let node = unsafe { &*scur };
+                    scalars.push(self.as_bigint(node.head)?);
+                    scur = node.next;
+                }
+                let mut points = Vec::new();
+                while !pcur.is_null() {
+                    let node = unsafe { &*pcur };
+                    points.push(self.as_g2(node.head)?);
+                    pcur = node.next;
+                }
+                Ok(self.alloc_bls_g2(builtins::bls_g2_msm(&scalars, &points)?))
+            }
+            Builtin::InsertCoin => {
+                let cs = self.as_bytestring(args[0])?;
+                let tn = self.as_bytestring(args[1])?;
+                let amt = self.as_bigint(args[2])?;
+                let val = self.as_value(args[3])?;
+                let next = builtins::value_insert_coin(cs, tn, &amt, val)?;
+                Ok(self.alloc_value(next))
+            }
+            Builtin::LookupCoin => {
+                let cs = self.as_bytestring(args[0])?;
+                let tn = self.as_bytestring(args[1])?;
+                let val = self.as_value(args[2])?;
+                Ok(self.alloc_bigint(builtins::value_lookup_coin(cs, tn, val)))
+            }
+            Builtin::UnionValue => {
+                let a = self.as_value(args[0])?;
+                let b = self.as_value(args[1])?;
+                let next = builtins::value_union(a, b)?;
+                Ok(self.alloc_value(next))
+            }
+            Builtin::ValueContains => {
+                let a = self.as_value(args[0])?;
+                let b = self.as_value(args[1])?;
+                Ok(encode_bool(builtins::value_contains(a, b)?))
+            }
+            Builtin::ValueData => {
+                let v = self.as_value(args[0])?;
+                let d = builtins::value_to_data(v)?;
+                Ok(self.alloc_data(d))
+            }
+            Builtin::UnValueData => {
+                let d = self.as_data(args[0])?;
+                let v = builtins::un_value_data(d)?;
+                Ok(self.alloc_value(v))
+            }
+            Builtin::ScaleValue => {
+                let c = self.as_bigint(args[0])?;
+                let v = self.as_value(args[1])?;
+                let next = builtins::scale_value(&c, v)?;
+                Ok(self.alloc_value(next))
+            }
+        }
+    }
+}
+
+// --- C-ABI runtime helpers invoked by JIT-compiled code ---
+
+pub unsafe extern "C" fn rt_alloc_slow(ctx: *mut RuntimeCtx, bytes: u64) -> *mut u8 {
+    let ctx = unsafe { &mut *ctx };
+    ctx.arena_alloc(bytes as usize)
+}
+
+pub unsafe extern "C" fn rt_const(ctx: *mut RuntimeCtx, idx: u64) -> Val {
+    let ctx = unsafe { &*ctx };
+    ctx.const_table[idx as usize]
+}
+
+pub unsafe extern "C" fn rt_make_builtin(ctx: *mut RuntimeCtx, builtin_id: u64) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let b = Builtin::from_flat_tag(builtin_id as u8).expect("valid builtin id");
+    ctx.alloc_partial_builtin(PartialBuiltin {
+        builtin: b,
+        forces_remaining: b.force_count(),
+        args: Vec::new(),
+    })
+}
+
+pub unsafe extern "C" fn rt_apply_slow(ctx: *mut RuntimeCtx, f: Val, arg: Val) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    if (f & TAG_MASK) == TAG_HEAP {
+        let ptr = (f - TAG_HEAP) as *const u64;
+        if unsafe { *ptr } == HEAP_PARTIAL_BUILTIN {
+            let obj = unsafe { &*(ptr as *const PoolRefObj) };
+            let mut pb = ctx.partial_builtins[obj.pool_idx as usize].clone();
+            if pb.forces_remaining > 0 {
+                return ctx.set_error(EvalError::TypeError(format!(
+                    "builtin {} applied before being forced",
+                    pb.builtin
+                )));
+            }
+            pb.args.push(arg);
+            if pb.args.len() == pb.builtin.arity() as usize {
+                let (cpu, mem) = cost::builtin_cost(pb.builtin);
+                if ctx.track_budget {
+                    ctx.cpu_budget -= cpu;
+                    ctx.mem_budget -= mem;
+                    if ctx.cpu_budget < 0 || ctx.mem_budget < 0 {
+                        return ctx.set_error(EvalError::OutOfBudget);
+                    }
+                }
+                return ctx.eval_builtin_slice(pb.builtin, &pb.args);
+            } else {
+                return ctx.alloc_partial_builtin(pb);
+            }
+        }
+    }
+    ctx.set_error(EvalError::TypeError("cannot apply non-function value".into()))
+}
+
+pub unsafe extern "C" fn rt_force_slow(ctx: *mut RuntimeCtx, d: Val) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    if (d & TAG_MASK) == TAG_HEAP {
+        let ptr = (d - TAG_HEAP) as *const u64;
+        if unsafe { *ptr } == HEAP_PARTIAL_BUILTIN {
+            let obj = unsafe { &*(ptr as *const PoolRefObj) };
+            let mut pb = ctx.partial_builtins[obj.pool_idx as usize].clone();
+            if pb.forces_remaining == 0 {
+                return ctx.set_error(EvalError::TypeError(format!(
+                    "builtin {} forced too many times",
+                    pb.builtin
+                )));
+            }
+            pb.forces_remaining -= 1;
+            return ctx.alloc_partial_builtin(pb);
+        }
+    }
+    ctx.set_error(EvalError::TypeError("cannot force non-delayed value".into()))
+}
+
+pub unsafe extern "C" fn rt_builtin_1(ctx: *mut RuntimeCtx, id: u64, a: Val) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let b = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    ctx.eval_builtin_slice(b, &[a])
+}
+
+pub unsafe extern "C" fn rt_builtin_2(ctx: *mut RuntimeCtx, id: u64, a: Val, b: Val) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    ctx.eval_builtin_slice(bi, &[a, b])
+}
+
+pub unsafe extern "C" fn rt_builtin_3(
+    ctx: *mut RuntimeCtx,
+    id: u64,
+    a: Val,
+    b: Val,
+    c: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    ctx.eval_builtin_slice(bi, &[a, b, c])
+}
+
+pub unsafe extern "C" fn rt_builtin_4(
+    ctx: *mut RuntimeCtx,
+    id: u64,
+    a: Val,
+    b: Val,
+    c: Val,
+    d: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    ctx.eval_builtin_slice(bi, &[a, b, c, d])
+}
+
+pub unsafe extern "C" fn rt_builtin_6(
+    ctx: *mut RuntimeCtx,
+    id: u64,
+    a: Val,
+    b: Val,
+    c: Val,
+    d: Val,
+    e: Val,
+    f: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    ctx.eval_builtin_slice(bi, &[a, b, c, d, e, f])
+}
+
+pub unsafe extern "C" fn rt_error(ctx: *mut RuntimeCtx) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    ctx.set_error(EvalError::ExplicitError)
+}
+
+pub unsafe extern "C" fn rt_type_error(ctx: *mut RuntimeCtx, code: u64) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let msg = match code {
+        1 => "expected bool in ifThenElse",
+        2 => "expected list in chooseList",
+        3 => "case scrutinee did not evaluate to Constr",
+        4 => "case branch index out of bounds",
+        5 => "cannot apply non-function value",
+        6 => "cannot force non-delayed value",
+        7 => return ctx.set_error(EvalError::UnboundVariable("unbound".into())),
+        _ => "runtime type error",
+    };
+    ctx.set_error(EvalError::TypeError(msg.into()))
+}
+
+pub unsafe extern "C" fn rt_out_of_budget(ctx: *mut RuntimeCtx) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    ctx.set_error(EvalError::OutOfBudget)
+}
+
+pub unsafe extern "C" fn rt_case_coerce(
+    ctx: *mut RuntimeCtx,
+    scrutinee: Val,
+    n_branches: u64,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    ctx.case_coerce(scrutinee, n_branches)
+}
+
+impl RuntimeCtx {
+    pub fn case_coerce(&mut self, scrutinee: Val, n_branches: u64) -> Val {
+        if (scrutinee & 1) == 0 {
+            let n = decode_fixnum_unchecked(scrutinee);
+            if n < 0 {
+                return self.set_error(EvalError::TypeError(
+                    "case on integer requires non-negative u64".into(),
+                ));
+            }
+            return alloc_coerced_constr(self, n as u64, &[]);
+        }
+        match scrutinee {
+            VAL_FALSE => {
+                if n_branches > 2 {
+                    return self.set_error(EvalError::TypeError(
+                        "case on bool expects at most 2 branches".into(),
+                    ));
+                }
+                return alloc_coerced_constr(self, 0, &[]);
+            }
+            VAL_TRUE => {
+                if n_branches > 2 {
+                    return self.set_error(EvalError::TypeError(
+                        "case on bool expects at most 2 branches".into(),
+                    ));
+                }
+                return alloc_coerced_constr(self, 1, &[]);
+            }
+            VAL_UNIT => {
+                if n_branches > 1 {
+                    return self.set_error(EvalError::TypeError(
+                        "case on unit expects at most 1 branch".into(),
+                    ));
+                }
+                return alloc_coerced_constr(self, 0, &[]);
+            }
+            _ => {}
+        }
+        if (scrutinee & TAG_MASK) == TAG_HEAP {
+            let ptr = (scrutinee - TAG_HEAP) as *const u64;
+            let hdr = unsafe { *ptr };
+            match hdr {
+                HEAP_CONSTR => return scrutinee,
+                HEAP_BIGINT => {
+                    let obj = unsafe { &*(ptr as *const PoolRefObj) };
+                    let tag: Result<u64, _> = (&self.bigints[obj.pool_idx as usize]).try_into();
+                    match tag {
+                        Ok(t) => return alloc_coerced_constr(self, t, &[]),
+                        Err(_) => {
+                            return self.set_error(EvalError::TypeError(
+                                "case on integer requires non-negative u64".into(),
+                            ));
+                        }
+                    }
+                }
+                HEAP_PAIR => {
+                    if n_branches > 1 {
+                        return self.set_error(EvalError::TypeError(
+                            "case on pair expects at most 1 branch".into(),
+                        ));
+                    }
+                    let p = unsafe { &*(ptr as *const PairObj) };
+                    return alloc_coerced_constr(self, 0, &[p.fst, p.snd]);
+                }
+                HEAP_LIST => {
+                    if n_branches > 2 {
+                        return self.set_error(EvalError::TypeError(
+                            "case on list expects at most 2 branches".into(),
+                        ));
+                    }
+                    let l = unsafe { &*(ptr as *const ListObj) };
+                    if l.head.is_null() {
+                        return alloc_coerced_constr(self, 1, &[]);
+                    } else {
+                        let node = unsafe { &*l.head };
+                        let tail = self.alloc_list_raw(l.elem_ty_id, node.next);
+                        return alloc_coerced_constr(self, 0, &[node.head, tail]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.set_error(EvalError::TypeError(
+            "case scrutinee cannot be cased".into(),
+        ))
+    }
+}
+
+fn alloc_coerced_constr(ctx: &mut RuntimeCtx, ctor_tag: u64, fields: &[Val]) -> Val {
+    let bytes = CONSTR_HEADER_SIZE + fields.len() * 8;
+    let ptr = ctx.arena_alloc(bytes) as *mut ConstrObj;
+    unsafe {
+        ptr.write(ConstrObj {
+            header: HEAP_CONSTR,
+            ctor_tag,
+            fields_len: fields.len() as u64,
+        });
+        if !fields.is_empty() {
+            let fields_ptr = (ptr as *mut u8).add(CONSTR_HEADER_SIZE) as *mut Val;
+            ptr::copy_nonoverlapping(fields.as_ptr(), fields_ptr, fields.len());
+        }
+    }
+    (ptr as u64) | TAG_HEAP
+}

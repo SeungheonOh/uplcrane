@@ -765,6 +765,208 @@ impl RuntimeCtx {
         }
     }
 
+    pub fn alloc_constr(&mut self, ctor_tag: u64, fields: &[Val]) -> Val {
+        alloc_coerced_constr(self, ctor_tag, fields)
+    }
+
+    #[inline]
+    pub fn call_closure(&mut self, func: Val, arg: Val) -> Val {
+        if (func & TAG_MASK) == TAG_CLOSURE {
+            let base = (func - TAG_CLOSURE) as *const u8;
+            let obj = unsafe { &*(base as *const ClosureObj) };
+            let env_ptr = unsafe { base.add(CLOSURE_HEADER_SIZE) as *const Val };
+            let f: extern "C" fn(*mut RuntimeCtx, *const Val, Val) -> Val =
+                unsafe { std::mem::transmute(obj.code_ptr) };
+            return f(self as *mut RuntimeCtx, env_ptr, arg);
+        }
+        unsafe { rt_apply_slow(self as *mut RuntimeCtx, func, arg) }
+    }
+
+    pub fn raw_constr_fields(&self, v: Val) -> Result<(u64, &[Val]), EvalError> {
+        if v == VAL_ERR {
+            return Err(self.error.clone().unwrap_or(EvalError::ExplicitError));
+        }
+        if (v & TAG_MASK) == TAG_HEAP {
+            let ptr = (v - TAG_HEAP) as *const u64;
+            if unsafe { *ptr } == HEAP_CONSTR {
+                let c = unsafe { &*(ptr as *const ConstrObj) };
+                let fields_ptr = unsafe { (ptr as *const u8).add(CONSTR_HEADER_SIZE) as *const Val };
+                let slice = unsafe { std::slice::from_raw_parts(fields_ptr, c.fields_len as usize) };
+                return Ok((c.ctor_tag, slice));
+            }
+        }
+        Err(EvalError::TypeError("expected Constr".into()))
+    }
+
+    pub fn raw_bytestring(&self, v: Val) -> Result<&[u8], EvalError> {
+        if v == VAL_ERR {
+            return Err(self.error.clone().unwrap_or(EvalError::ExplicitError));
+        }
+        self.as_bytestring(v)
+    }
+
+    pub fn clone_val_into(
+        src: &RuntimeCtx,
+        dst: &mut RuntimeCtx,
+        v: Val,
+        memo: &mut HashMap<Val, Val>,
+    ) -> Val {
+        if (v & 1) == 0 || v == VAL_UNIT || v == VAL_FALSE || v == VAL_TRUE || v == VAL_ERR {
+            return v;
+        }
+        if let Some(&cached) = memo.get(&v) {
+            return cached;
+        }
+        let cloned = match v & TAG_MASK {
+            TAG_CLOSURE => unsafe {
+                let base = (v - TAG_CLOSURE) as *const u8;
+                let obj = &*(base as *const ClosureObj);
+                let env_cnt = (obj.env_len & 0xFFFF_FFFF) as usize;
+                let env_src = std::slice::from_raw_parts(base.add(CLOSURE_HEADER_SIZE) as *const Val, env_cnt);
+                let mut cloned_env = Vec::with_capacity(env_cnt);
+                for &ev in env_src {
+                    cloned_env.push(Self::clone_val_into(src, dst, ev, memo));
+                }
+                let out_ptr = dst.arena_alloc(CLOSURE_HEADER_SIZE + env_cnt * 8);
+                (out_ptr as *mut ClosureObj).write(ClosureObj {
+                    code_ptr: obj.code_ptr,
+                    env_len: obj.env_len,
+                });
+                if env_cnt > 0 {
+                    ptr::copy_nonoverlapping(
+                        cloned_env.as_ptr(),
+                        out_ptr.add(CLOSURE_HEADER_SIZE) as *mut Val,
+                        env_cnt,
+                    );
+                }
+                (out_ptr as u64) | TAG_CLOSURE
+            },
+            TAG_DELAY => unsafe {
+                let base = (v - TAG_DELAY) as *const u8;
+                let obj = &*(base as *const DelayObj);
+                let env_cnt = (obj.env_len & 0xFFFF_FFFF) as usize;
+                let env_src = std::slice::from_raw_parts(base.add(DELAY_HEADER_SIZE) as *const Val, env_cnt);
+                let mut cloned_env = Vec::with_capacity(env_cnt);
+                for &ev in env_src {
+                    cloned_env.push(Self::clone_val_into(src, dst, ev, memo));
+                }
+                let out_ptr = dst.arena_alloc(DELAY_HEADER_SIZE + env_cnt * 8);
+                (out_ptr as *mut DelayObj).write(DelayObj {
+                    code_ptr: obj.code_ptr,
+                    env_len: obj.env_len,
+                });
+                if env_cnt > 0 {
+                    ptr::copy_nonoverlapping(
+                        cloned_env.as_ptr(),
+                        out_ptr.add(DELAY_HEADER_SIZE) as *mut Val,
+                        env_cnt,
+                    );
+                }
+                (out_ptr as u64) | TAG_DELAY
+            },
+            TAG_HEAP => {
+                let ptr = (v - TAG_HEAP) as *const u64;
+                let header = unsafe { *ptr };
+                match header {
+                    HEAP_CONSTR => unsafe {
+                        let c = &*(ptr as *const ConstrObj);
+                        let fields_ptr = (ptr as *const u8).add(CONSTR_HEADER_SIZE) as *const Val;
+                        let slice = std::slice::from_raw_parts(fields_ptr, c.fields_len as usize);
+                        let mut out_fields = Vec::with_capacity(slice.len());
+                        for &f in slice {
+                            out_fields.push(Self::clone_val_into(src, dst, f, memo));
+                        }
+                        dst.alloc_constr(c.ctor_tag, &out_fields)
+                    },
+                    HEAP_PAIR => unsafe {
+                        let p = &*(ptr as *const PairObj);
+                        let a_ty = src.type_interner.get(p.fst_ty_id).unwrap().clone();
+                        let b_ty = src.type_interner.get(p.snd_ty_id).unwrap().clone();
+                        let fst = Self::clone_val_into(src, dst, p.fst, memo);
+                        let snd = Self::clone_val_into(src, dst, p.snd, memo);
+                        dst.alloc_pair(&a_ty, &b_ty, fst, snd)
+                    },
+                    HEAP_LIST => unsafe {
+                        let l = &*(ptr as *const ListObj);
+                        let elem_ty = src.type_interner.get(l.elem_ty_id).unwrap().clone();
+                        let dst_ty_id = dst.type_interner.intern(&elem_ty);
+                        let mut elems = Vec::new();
+                        let mut cur = l.head;
+                        while !cur.is_null() {
+                            elems.push(Self::clone_val_into(src, dst, (*cur).head, memo));
+                            cur = (*cur).next;
+                        }
+                        let mut node: *const ConsNode = ptr::null();
+                        for ev in elems.into_iter().rev() {
+                            node = dst.alloc_cons_node(ev, node);
+                        }
+                        dst.alloc_list_raw(dst_ty_id, node)
+                    },
+                    HEAP_BIGINT => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_bigint(src.bigints[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_BYTESTRING => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_bytestring(src.bytestrings[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_STRING => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_string(src.strings[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_DATA => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_data(src.datas[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_BLS_G1 => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_bls_g1(src.bls_g1s[obj.pool_idx as usize])
+                    },
+                    HEAP_BLS_G2 => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_bls_g2(src.bls_g2s[obj.pool_idx as usize])
+                    },
+                    HEAP_BLS_ML => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_bls_ml(src.bls_mls[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_VALUE => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        dst.alloc_value(src.values[obj.pool_idx as usize].clone())
+                    },
+                    HEAP_ARRAY => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        let (ty_id, items) = &src.arrays[obj.pool_idx as usize];
+                        let elem_ty = src.type_interner.get(*ty_id).unwrap().clone();
+                        let dst_ty_id = dst.type_interner.intern(&elem_ty);
+                        let mut out_items = Vec::with_capacity(items.len());
+                        for &it in items {
+                            out_items.push(Self::clone_val_into(src, dst, it, memo));
+                        }
+                        dst.alloc_array(dst_ty_id, out_items)
+                    },
+                    HEAP_PARTIAL_BUILTIN => unsafe {
+                        let obj = &*(ptr as *const PoolRefObj);
+                        let pb = &src.partial_builtins[obj.pool_idx as usize];
+                        let mut new_args = Vec::with_capacity(pb.args.len());
+                        for &a in &pb.args {
+                            new_args.push(Self::clone_val_into(src, dst, a, memo));
+                        }
+                        dst.alloc_partial_builtin(PartialBuiltin {
+                            builtin: pb.builtin,
+                            forces_remaining: pb.forces_remaining,
+                            args: new_args,
+                        })
+                    },
+                    _ => VAL_ERR,
+                }
+            }
+            _ => VAL_ERR,
+        };
+        memo.insert(v, cloned);
+        cloned
+    }
+
     pub fn set_error(&mut self, err: EvalError) -> Val {
         if self.error.is_none() {
             self.error = Some(err);

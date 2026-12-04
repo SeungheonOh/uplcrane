@@ -1,0 +1,10 @@
+[package]
+name = "uplcrane-gb"
+version = "0.1.0"
+edition = "2024"
+description = "Game Boy (DMG) emulator written in pure UPLC 1.1.0, JIT-compiled by uplcrane"
+
+[dependencies]
+uplcrane = { path = ".." }
+libc = "0.2"
+num-traits = "0.2"

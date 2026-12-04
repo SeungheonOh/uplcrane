@@ -174,6 +174,20 @@ impl BaselineCompiledProgram {
         }
     }
 
+    pub fn execute_val_in_ctx(&self, ctx: &mut RuntimeCtx, budget: ExBudget) -> Val {
+        ctx.reset(budget, self.inner.track_budget);
+        ctx.lazy_inner = (&*self.inner as *const BaselineInner) as usize;
+        let entry_fn: extern "C" fn(*mut RuntimeCtx, *const Val, Val) -> Val =
+            unsafe { std::mem::transmute(self.entry_addr) };
+        entry_fn(ctx as *mut RuntimeCtx, ptr::null(), 0)
+    }
+
+    #[inline]
+    pub fn call_closure_in_ctx(&self, ctx: &mut RuntimeCtx, func: Val, arg: Val) -> Val {
+        ctx.lazy_inner = (&*self.inner as *const BaselineInner) as usize;
+        ctx.call_closure(func, arg)
+    }
+
     pub fn execute_term(&self, budget: ExBudget) -> Result<Term, EvalError> {
         let mut ctx = self.new_ctx(budget);
         ctx.lazy_inner = (&*self.inner as *const BaselineInner) as usize;
@@ -1714,10 +1728,6 @@ mod backend {
     const X19: u32 = 19;
     const X20: u32 = 20;
     const X21: u32 = 21;
-    #[allow(dead_code)]
-    const X29: u32 = 29;
-    #[allow(dead_code)]
-    const X30: u32 = 30;
     const XZR_SP: u32 = 31;
 
     const COND_EQ: u32 = 0x0;

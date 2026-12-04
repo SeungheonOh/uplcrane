@@ -137,37 +137,6 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    fn read_varuint_bigint(&mut self) -> Result<BigInt, FlatError> {
-        let mut acc = 0u128;
-        let mut shift = 0u32;
-        loop {
-            let byte = self.read_u8()?;
-            let low = (byte & 0x7f) as u128;
-            if shift < 121 {
-                acc |= low << shift;
-                if (byte & 0x80) == 0 {
-                    return Ok(BigInt::from(acc));
-                }
-                shift += 7;
-            } else {
-                let mut big = BigInt::from(acc) | (BigInt::from(low) << shift);
-                if (byte & 0x80) == 0 {
-                    return Ok(big);
-                }
-                shift += 7;
-                loop {
-                    let b = self.read_u8()?;
-                    big |= BigInt::from(b & 0x7f) << shift;
-                    if (b & 0x80) == 0 {
-                        return Ok(big);
-                    }
-                    shift += 7;
-                }
-            }
-        }
-    }
-
     #[inline]
     pub(crate) fn read_int_or_fixnum(&mut self) -> Result<Result<i64, BigInt>, FlatError> {
         let mut acc = 0u64;

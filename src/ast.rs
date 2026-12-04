@@ -71,7 +71,7 @@ pub fn alpha_eq_term(a: &Term, b: &Term) -> bool {
     alpha_eq_inner(a, b, &mut env_a, &mut env_b)
 }
 
-fn resolve_index<'a>(name: &Name, scope: &[&'a str]) -> Option<usize> {
+fn resolve_index(name: &Name, scope: &[&str]) -> Option<usize> {
     if name.index > 0 {
         Some(name.index)
     } else {

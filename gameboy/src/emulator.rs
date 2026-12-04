@@ -1,17 +1,32 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use num_traits::ToPrimitive;
 
-use crate::ast::{Builtin, Constant, EvalResult, Name, OutputValue, Program, Term, Version};
+use uplcrane::ast::{Builtin, Constant, EvalResult, ExBudget, Name, OutputValue, Program, Term, Version};
+use uplcrane::baseline_jit::BaselineCompiledProgram;
+use uplcrane::flat_ast::FlatAst;
+use uplcrane::ir::lower_program;
+use uplcrane::jit::{CompiledProgram, JitConfig, JitEngine, OptLevel};
+use uplcrane::runtime::{RuntimeCtx, VAL_ERR, Val, encode_fixnum};
 
 pub const GB_WIDTH: usize = 160;
 pub const GB_HEIGHT: usize = 144;
 pub const GB_FRAMEBUFFER_BYTES: usize = (GB_WIDTH * GB_HEIGHT) / 4; // 5,760 bytes (2bpp packed)
 pub const GB_FRAME_CYCLES: u64 = 70_224;
 pub const GB_CPU_HZ: f64 = 4_194_304.0;
+
+pub const JOY_RIGHT: u8 = 1 << 0;
+pub const JOY_LEFT: u8 = 1 << 1;
+pub const JOY_UP: u8 = 1 << 2;
+pub const JOY_DOWN: u8 = 1 << 3;
+pub const JOY_A: u8 = 1 << 4;
+pub const JOY_B: u8 = 1 << 5;
+pub const JOY_SELECT: u8 = 1 << 6;
+pub const JOY_START: u8 = 1 << 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameBoyRunResult {
@@ -73,6 +88,267 @@ impl GameBoyRunResult {
             l: get_u64(10)? as u8,
             sp: get_u64(11)? as u16,
             total_cycles: get_u64(12)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameBoyStateInfo {
+    pub pc: u16,
+    pub sp: u16,
+    pub a: u8,
+    pub f: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+    pub e: u8,
+    pub h: u8,
+    pub l: u8,
+    pub total_cycles: u64,
+    pub serial: Vec<u8>,
+}
+
+pub struct GameBoyBuildMetrics {
+    pub node_count: usize,
+    pub build_time: Duration,
+    pub compile_time: Duration,
+}
+
+enum SessionProgram {
+    Cranelift(CompiledProgram),
+    Baseline(BaselineCompiledProgram),
+}
+
+/// Interactive host session calling pure UPLC `step_fn` and `render_fn` on demand,
+/// backed by double-buffered `RuntimeCtx` arena compaction for unbounded playtime.
+pub struct GameBoySession {
+    program: SessionProgram,
+    ctx_front: RuntimeCtx,
+    ctx_back: RuntimeCtx,
+    init_state_val: Val,
+    state_val: Val,
+    step_fn_val: Val,
+    render_fn_val: Val,
+    compactions: usize,
+}
+
+impl GameBoySession {
+    pub fn new(rom: &[u8], use_baseline: bool) -> Result<(Self, GameBoyBuildMetrics), String> {
+        let tb = Instant::now();
+        let uplc = build_interactive_gameboy_uplc(rom);
+        let node_count = uplc.node_count();
+        let prog = uplc.to_program();
+        let build_time = tb.elapsed();
+
+        let engine = JitEngine::new().map_err(|e| format!("JitEngine init: {e}"))?;
+        let budget = ExBudget::unlimited();
+        let cfg = JitConfig {
+            track_budget: false,
+            capture_clif: false,
+            opt_level: if use_baseline { OptLevel::None } else { OptLevel::Speed },
+        };
+
+        let tc = Instant::now();
+        let (program, mut ctx_front, ctx_back) = if use_baseline {
+            let compiled = engine
+                .compile_baseline(FlatAst::from_program(&prog), cfg)
+                .map_err(|e| format!("baseline compile: {e}"))?;
+            let f = compiled.new_ctx(budget);
+            let b = compiled.new_ctx(budget);
+            (SessionProgram::Baseline(compiled), f, b)
+        } else {
+            let ir = lower_program(&prog).map_err(|e| format!("IR lower: {e}"))?;
+            let compiled = engine
+                .compile(&ir, cfg)
+                .map_err(|e| format!("JIT compile: {e}"))?;
+            let f = compiled.new_ctx(budget);
+            let b = compiled.new_ctx(budget);
+            (SessionProgram::Cranelift(compiled), f, b)
+        };
+        let compile_time = tc.elapsed();
+
+        let root_val = match &program {
+            SessionProgram::Cranelift(p) => p.execute_val_in_ctx(&mut ctx_front, budget),
+            SessionProgram::Baseline(p) => p.execute_val_in_ctx(&mut ctx_front, budget),
+        };
+        let (tag, fields) = ctx_front
+            .raw_constr_fields(root_val)
+            .map_err(|e| format!("interactive entry did not return Constr: {e}"))?;
+        if tag != 0 || fields.len() != 3 {
+            return Err(format!(
+                "expected Constr 0 [init_state, step_fn, render_fn], got Constr {tag} ({} fields)",
+                fields.len()
+            ));
+        }
+        let init_state_val = fields[0];
+        let step_fn_val = fields[1];
+        let render_fn_val = fields[2];
+
+        Ok((
+            Self {
+                program,
+                ctx_front,
+                ctx_back,
+                init_state_val,
+                state_val: init_state_val,
+                step_fn_val,
+                render_fn_val,
+                compactions: 0,
+            },
+            GameBoyBuildMetrics {
+                node_count,
+                build_time,
+                compile_time,
+            },
+        ))
+    }
+
+    pub fn engine_name(&self) -> &'static str {
+        match &self.program {
+            SessionProgram::Cranelift(_) => "Tier-2 Cranelift",
+            SessionProgram::Baseline(_) => "Tier-1 Baseline",
+        }
+    }
+
+    pub fn arena_bytes(&self) -> usize {
+        self.ctx_front.arena_bytes_used()
+    }
+
+    pub fn compactions(&self) -> usize {
+        self.compactions
+    }
+
+    pub fn reset(&mut self) {
+        self.state_val = self.init_state_val;
+    }
+
+    /// Deep-copies live roots (`state`, `init_state`, `step_fn`, `render_fn`) into `ctx_back`
+    /// and swaps arenas so unbounded per-cycle execution stays bounded in RAM.
+    pub fn compact(&mut self) {
+        self.ctx_back.reset(ExBudget::unlimited(), false);
+        self.ctx_back.lazy_inner = self.ctx_front.lazy_inner;
+        let mut memo = HashMap::with_capacity(512);
+        let new_init =
+            RuntimeCtx::clone_val_into(&self.ctx_front, &mut self.ctx_back, self.init_state_val, &mut memo);
+        let new_state =
+            RuntimeCtx::clone_val_into(&self.ctx_front, &mut self.ctx_back, self.state_val, &mut memo);
+        let new_step =
+            RuntimeCtx::clone_val_into(&self.ctx_front, &mut self.ctx_back, self.step_fn_val, &mut memo);
+        let new_render =
+            RuntimeCtx::clone_val_into(&self.ctx_front, &mut self.ctx_back, self.render_fn_val, &mut memo);
+        self.init_state_val = new_init;
+        self.state_val = new_state;
+        self.step_fn_val = new_step;
+        self.render_fn_val = new_render;
+        std::mem::swap(&mut self.ctx_front, &mut self.ctx_back);
+        self.compactions += 1;
+    }
+
+    #[inline]
+    fn call_fn(&mut self, func: Val, arg: Val) -> Val {
+        match &self.program {
+            SessionProgram::Cranelift(p) => p.call_closure_in_ctx(&mut self.ctx_front, func, arg),
+            SessionProgram::Baseline(p) => p.call_closure_in_ctx(&mut self.ctx_front, func, arg),
+        }
+    }
+
+    #[inline]
+    pub fn step(&mut self, joypad: u8, max_cycles: u64) -> Result<u64, String> {
+        // Keep a generous 32 MiB compaction watermark so live tree sharing survives cleanly.
+        if self.ctx_front.arena_bytes_used() > 32 * 1024 * 1024 {
+            self.compact();
+        }
+        let pkt = self.ctx_front.alloc_constr(
+            0,
+            &[
+                self.state_val,
+                encode_fixnum(joypad as i64),
+                encode_fixnum(max_cycles as i64),
+            ],
+        );
+        let next_state = self.call_fn(self.step_fn_val, pkt);
+        if next_state == VAL_ERR {
+            return Err(format!(
+                "UPLC step error: {:?}",
+                self.ctx_front.error
+            ));
+        }
+        self.state_val = next_state;
+        let (_, fields) = self
+            .ctx_front
+            .raw_constr_fields(self.state_val)
+            .map_err(|e| format!("invalid State returned by step_fn: {e}"))?;
+        if fields.len() != 14 {
+            return Err(format!("expected 14 State fields, got {}", fields.len()));
+        }
+        let tc = ((fields[12] as i64) >> 1) as u64;
+        Ok(tc)
+    }
+
+    pub fn step_frame(&mut self, joypad: u8, cycles_per_call: u64) -> Result<(usize, u64), String> {
+        let start_cyc = self.total_cycles()?;
+        let target = start_cyc + GB_FRAME_CYCLES;
+        let chunk = cycles_per_call.max(1);
+        let mut calls = 0usize;
+        let mut cur = start_cyc;
+        while cur < target {
+            let rem = target - cur;
+            let step_budget = rem.min(chunk);
+            cur = self.step(joypad, step_budget)?;
+            calls += 1;
+        }
+        Ok((calls, cur - start_cyc))
+    }
+
+    pub fn render_framebuffer(&mut self) -> Result<Vec<u8>, String> {
+        if self.ctx_front.arena_bytes_used() > 32 * 1024 * 1024 {
+            self.compact();
+        }
+        let fb_val = self.call_fn(self.render_fn_val, self.state_val);
+        let bytes = self
+            .ctx_front
+            .raw_bytestring(fb_val)
+            .map_err(|e| format!("render_fn error: {e}"))?;
+        Ok(bytes.to_vec())
+    }
+
+    #[inline]
+    pub fn total_cycles(&self) -> Result<u64, String> {
+        let (_, fields) = self
+            .ctx_front
+            .raw_constr_fields(self.state_val)
+            .map_err(|e| format!("invalid State: {e}"))?;
+        Ok(((fields[12] as i64) >> 1) as u64)
+    }
+
+    pub fn state_info(&self) -> Result<GameBoyStateInfo, String> {
+        let (_, f) = self
+            .ctx_front
+            .raw_constr_fields(self.state_val)
+            .map_err(|e| format!("invalid State: {e}"))?;
+        let (_, mem_fields) = self
+            .ctx_front
+            .raw_constr_fields(f[13])
+            .map_err(|e| format!("invalid Mem: {e}"))?;
+        let serial = self
+            .ctx_front
+            .raw_bytestring(mem_fields[4])
+            .map_err(|e| format!("invalid serial ByteString: {e}"))?
+            .to_vec();
+        let fx = |idx: usize| -> i64 { (f[idx] as i64) >> 1 };
+        Ok(GameBoyStateInfo {
+            a: fx(0) as u8,
+            f: fx(1) as u8,
+            b: fx(2) as u8,
+            c: fx(3) as u8,
+            d: fx(4) as u8,
+            e: fx(5) as u8,
+            h: fx(6) as u8,
+            l: fx(7) as u8,
+            sp: fx(8) as u16,
+            pc: fx(9) as u16,
+            total_cycles: fx(12) as u64,
+            serial,
         })
     }
 }
@@ -502,6 +778,39 @@ fn t4_set(nd: Uplc, i: Uplc, sv: Uplc) -> Uplc {
     )
 }
 
+fn t256_get_word(t256: Uplc, widx: Uplc) -> Uplc {
+    app(
+        v("t64_get_word_fn"),
+        constr(
+            0,
+            vec![
+                t4_get(t256, quot(widx.clone(), int(64))),
+                rem(widx, int(64)),
+            ],
+        ),
+    )
+}
+
+fn t256_set_word(t256: Uplc, widx: Uplc, w: Uplc) -> Uplc {
+    let_many(
+        &[
+            ("t256n", t256),
+            ("wi256", widx),
+            ("q256", quot(v("wi256"), int(64))),
+            ("r256", rem(v("wi256"), int(64))),
+            ("c64", t4_get(v("t256n"), v("q256"))),
+            (
+                "nc64",
+                app(
+                    v("t64_set_word_fn"),
+                    constr(0, vec![v("c64"), v("r256"), w]),
+                ),
+            ),
+        ],
+        t4_set(v("t256n"), v("q256"), v("nc64")),
+    )
+}
+
 fn t64_get_word(t64: Uplc, widx: Uplc) -> Uplc {
     app(
         v("t8_get"),
@@ -540,6 +849,30 @@ fn t64_set_word(t64: Uplc, widx: Uplc, w: Uplc) -> Uplc {
                     ],
                 ),
             ),
+        ),
+    )
+}
+
+fn t64_get_word_fn() -> Uplc {
+    // Takes `Constr 0 [t64, widx]` (widx in 0..63)
+    lam(
+        "p64wg",
+        case_c(
+            v("p64wg"),
+            &["t", "wi"],
+            t64_get_word(v("t"), v("wi")),
+        ),
+    )
+}
+
+fn t64_set_word_fn() -> Uplc {
+    // Takes `Constr 0 [t64, widx, w]` (widx in 0..63)
+    lam(
+        "p64ws",
+        case_c(
+            v("p64ws"),
+            &["t", "wi", "w"],
+            t64_set_word(v("t"), v("wi"), v("w")),
         ),
     )
 }
@@ -969,14 +1302,15 @@ fn daa_exec_fn() -> Uplc {
 }
 
 fn mem_read_fn() -> Uplc {
-    // Takes `Constr 0 [mem, div_ly, addr]` -> byte 0..255
+    // Takes `Constr 0 [mem, ppu_info, joy_in, addr]` -> byte 0..255
+    // `ppu_info = div_v * 1024 + ly_v * 4 + mode_v`
     lam(
         "mrp",
         case_c(
             v("mrp"),
-            &["mem", "div_ly", "addr"],
+            &["mem", "div_ly", "joy_in", "addr"],
             if_(
-                lt(v("addr"), int(0x8000)),
+                lt(v("addr"), int(0x4000)),
                 if_(
                     lt(v("addr"), v("rom_len")),
                     idx_bs(v("rom"), v("addr")),
@@ -984,70 +1318,117 @@ fn mem_read_fn() -> Uplc {
                 ),
                 case_c(
                     v("mem"),
-                    &["mvram", "mwram", "moam", "mio", "mser"],
+                    &["mvram", "mwram", "moam", "mio", "mser", "mcfg", "mlines"],
                     if_(
-                        lt(v("addr"), int(0xA000)),
-                        app(v("t2048_get"), constr(0, vec![v("mvram"), sub(v("addr"), int(0x8000))])),
-                        if_(
-                            lt(v("addr"), int(0xC000)),
-                            int(0xFF),
+                        lt(v("addr"), int(0x8000)),
+                        let_many(
+                            &[
+                                ("bank", rem(v("mcfg"), int(256))),
+                                ("raddr", add(mul(v("bank"), int(16384)), sub(v("addr"), int(16384)))),
+                            ],
                             if_(
-                                lt(v("addr"), int(0xFE00)),
-                                app(
-                                    v("t2048_get"),
-                                    constr(
-                                        0,
-                                        vec![v("mwram"), rem(sub(v("addr"), int(0xC000)), int(0x2000))],
-                                    ),
-                                ),
+                                lt(v("raddr"), v("rom_len")),
+                                idx_bs(v("rom"), v("raddr")),
+                                int(0x00),
+                            ),
+                        ),
+                        if_(
+                            lt(v("addr"), int(0xA000)),
+                            app(v("t2048_get"), constr(0, vec![v("mvram"), sub(v("addr"), int(0x8000))])),
+                            if_(
+                                lt(v("addr"), int(0xC000)),
+                                int(0xFF),
                                 if_(
-                                    lt(v("addr"), int(0xFF00)),
-                                    if_(
-                                        lt(v("addr"), int(0xFEA0)),
-                                        app(
-                                            v("t64_get"),
-                                            constr(0, vec![v("moam"), sub(v("addr"), int(0xFE00))]),
+                                    lt(v("addr"), int(0xFE00)),
+                                    app(
+                                        v("t2048_get"),
+                                        constr(
+                                            0,
+                                            vec![v("mwram"), rem(sub(v("addr"), int(0xC000)), int(0x2000))],
                                         ),
-                                        int(0xFF),
                                     ),
-                                    let_(
-                                        "off",
-                                        sub(v("addr"), int(0xFF00)),
+                                    if_(
+                                        lt(v("addr"), int(0xFF00)),
                                         if_(
-                                            eq(v("off"), int(0)),
-                                            // P1/JOYP: active-low bits
-                                            let_(
-                                                "p1",
-                                                app(v("t64_get"), constr(0, vec![v("mio"), int(0)])),
-                                                let_many(
-                                                    &[
-                                                        ("sel_d", eq(rem(quot(v("p1"), int(16)), int(2)), int(0))),
-                                                        ("sel_b", eq(rem(quot(v("p1"), int(32)), int(2)), int(0))),
-                                                        (
-                                                            "pressed",
-                                                            call_or8(
-                                                                if_(v("sel_d"), rem(v("joypad"), int(16)), int(0)),
-                                                                if_(v("sel_b"), quot(v("joypad"), int(16)), int(0)),
+                                            lt(v("addr"), int(0xFEA0)),
+                                            app(
+                                                v("t64_get"),
+                                                constr(0, vec![v("moam"), sub(v("addr"), int(0xFE00))]),
+                                            ),
+                                            int(0xFF),
+                                        ),
+                                        let_(
+                                            "off",
+                                            sub(v("addr"), int(0xFF00)),
+                                            if_(
+                                                eq(v("off"), int(0)),
+                                                // P1/JOYP: active-low bits from dynamic joy_in
+                                                let_(
+                                                    "p1",
+                                                    app(v("t64_get"), constr(0, vec![v("mio"), int(0)])),
+                                                    let_many(
+                                                        &[
+                                                            ("sel_d", eq(rem(quot(v("p1"), int(16)), int(2)), int(0))),
+                                                            ("sel_b", eq(rem(quot(v("p1"), int(32)), int(2)), int(0))),
+                                                            (
+                                                                "pressed",
+                                                                call_or8(
+                                                                    if_(v("sel_d"), rem(v("joy_in"), int(16)), int(0)),
+                                                                    if_(v("sel_b"), quot(v("joy_in"), int(16)), int(0)),
+                                                                ),
                                                             ),
-                                                        ),
-                                                        ("nib", sub(int(15), v("pressed"))),
-                                                    ],
-                                                    add(
-                                                        int(0xC0),
+                                                            ("nib", sub(int(15), v("pressed"))),
+                                                        ],
                                                         add(
-                                                            mul(rem(quot(v("p1"), int(16)), int(4)), int(16)),
-                                                            v("nib"),
+                                                            int(0xC0),
+                                                            add(
+                                                                mul(rem(quot(v("p1"), int(16)), int(4)), int(16)),
+                                                                v("nib"),
+                                                            ),
                                                         ),
                                                     ),
                                                 ),
-                                            ),
-                                            if_(
-                                                eq(v("off"), int(4)),
-                                                quot(v("div_ly"), int(256)),
                                                 if_(
-                                                    eq(v("off"), int(0x44)),
-                                                    rem(v("div_ly"), int(256)),
-                                                    app(v("t64_get"), constr(0, vec![v("mio"), v("off")])),
+                                                    eq(v("off"), int(4)),
+                                                    quot(v("div_ly"), int(1024)),
+                                                    if_(
+                                                        eq(v("off"), int(0x41)),
+                                                        let_many(
+                                                            &[
+                                                                ("st", app(v("t64_get"), constr(0, vec![v("mio"), int(0x41)]))),
+                                                                ("lcdc", app(v("t64_get"), constr(0, vec![v("mio"), int(0x40)]))),
+                                                                ("base", add(int(0x80), mul(rem(quot(v("st"), int(8)), int(16)), int(8)))),
+                                                            ],
+                                                            if_(
+                                                                lt(v("lcdc"), int(128)),
+                                                                v("base"),
+                                                                let_many(
+                                                                    &[
+                                                                        ("ly", rem(quot(v("div_ly"), int(4)), int(256))),
+                                                                        ("mode", rem(v("div_ly"), int(4))),
+                                                                        ("lyc", app(v("t64_get"), constr(0, vec![v("mio"), int(0x45)]))),
+                                                                    ],
+                                                                    add(
+                                                                        add(v("base"), if_(eq(v("ly"), v("lyc")), int(4), int(0))),
+                                                                        v("mode"),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        if_(
+                                                            eq(v("off"), int(0x44)),
+                                                            let_(
+                                                                "lcdc",
+                                                                app(v("t64_get"), constr(0, vec![v("mio"), int(0x40)])),
+                                                                if_(
+                                                                    lt(v("lcdc"), int(128)),
+                                                                    int(0),
+                                                                    rem(quot(v("div_ly"), int(4)), int(256)),
+                                                                ),
+                                                            ),
+                                                            app(v("t64_get"), constr(0, vec![v("mio"), v("off")])),
+                                                        ),
+                                                    ),
                                                 ),
                                             ),
                                         ),
@@ -1080,7 +1461,7 @@ fn oam_dma_fn() -> Uplc {
                                 "bv",
                                 app(
                                     v("mem_read"),
-                                    constr(0, vec![v("mem"), int(0), add(v("sbase"), v("di"))]),
+                                    constr(0, vec![v("mem"), int(0), int(0), add(v("sbase"), v("di"))]),
                                 ),
                             ),
                             (
@@ -1098,19 +1479,51 @@ fn oam_dma_fn() -> Uplc {
     )
 }
 
-fn mem_write_fn() -> Uplc {
+fn mem_write_fn(has_mbc: bool) -> Uplc {
     // Takes `Constr 0 [mem, addr, val]` -> updated `Mem`
+    let rom_write_expr = if has_mbc {
+        if_(
+            le(int(0x2000), v("addr")),
+            if_(
+                lt(v("addr"), int(0x4000)),
+                let_many(
+                    &[
+                        ("raw5", rem(v("val"), int(32))),
+                        ("b0", if_(eq(v("raw5"), int(0)), int(1), v("raw5"))),
+                        ("nbank", rem(v("b0"), v("rom_banks"))),
+                        ("ncfg", add(mul(quot(v("mcfg"), int(256)), int(256)), v("nbank"))),
+                    ],
+                    constr(
+                        0,
+                        vec![
+                            v("mvram"),
+                            v("mwram"),
+                            v("moam"),
+                            v("mio"),
+                            v("mser"),
+                            v("ncfg"),
+                            v("mlines"),
+                        ],
+                    ),
+                ),
+                v("mem"),
+            ),
+            v("mem"),
+        )
+    } else {
+        v("mem")
+    };
     lam(
         "mwp",
         case_c(
             v("mwp"),
             &["mem", "addr", "val"],
-            if_(
-                lt(v("addr"), int(0x8000)),
+            case_c(
                 v("mem"),
-                case_c(
-                    v("mem"),
-                    &["mvram", "mwram", "moam", "mio", "mser"],
+                &["mvram", "mwram", "moam", "mio", "mser", "mcfg", "mlines"],
+                if_(
+                    lt(v("addr"), int(0x8000)),
+                    rom_write_expr,
                     if_(
                         lt(v("addr"), int(0xA000)),
                         constr(
@@ -1124,6 +1537,8 @@ fn mem_write_fn() -> Uplc {
                                 v("moam"),
                                 v("mio"),
                                 v("mser"),
+                                v("mcfg"),
+                                v("mlines"),
                             ],
                         ),
                         if_(
@@ -1149,6 +1564,8 @@ fn mem_write_fn() -> Uplc {
                                         v("moam"),
                                         v("mio"),
                                         v("mser"),
+                                        v("mcfg"),
+                                        v("mlines"),
                                     ],
                                 ),
                                 if_(
@@ -1173,6 +1590,8 @@ fn mem_write_fn() -> Uplc {
                                                 ),
                                                 v("mio"),
                                                 v("mser"),
+                                                v("mcfg"),
+                                                v("mlines"),
                                             ],
                                         ),
                                         v("mem"),
@@ -1223,6 +1642,8 @@ fn mem_write_fn() -> Uplc {
                                                             v("moam"),
                                                             v("nio"),
                                                             v("nser"),
+                                                            v("mcfg"),
+                                                            v("mlines"),
                                                         ],
                                                     ),
                                                 ),
@@ -1237,52 +1658,13 @@ fn mem_write_fn() -> Uplc {
                                                             constr(0, vec![v("mio"), int(2), v("val")]),
                                                         ),
                                                         v("mser"),
+                                                        v("mcfg"),
+                                                        v("mlines"),
                                                     ],
                                                 ),
                                             ),
                                             if_(
-                                                eq(v("off"), int(0x46)),
-                                                let_many(
-                                                    &[
-                                                        (
-                                                            "nio",
-                                                            app(
-                                                                v("t64_set"),
-                                                                constr(
-                                                                    0,
-                                                                    vec![v("mio"), int(0x46), v("val")],
-                                                                ),
-                                                            ),
-                                                        ),
-                                                        (
-                                                            "noam",
-                                                            app(
-                                                                v("oam_dma"),
-                                                                constr(
-                                                                    0,
-                                                                    vec![
-                                                                        v("mem"),
-                                                                        mul(
-                                                                            rem(v("val"), int(240)),
-                                                                            int(256),
-                                                                        ),
-                                                                        v("moam"),
-                                                                    ],
-                                                                ),
-                                                            ),
-                                                        ),
-                                                    ],
-                                                    constr(
-                                                        0,
-                                                        vec![
-                                                            v("mvram"),
-                                                            v("mwram"),
-                                                            v("noam"),
-                                                            v("nio"),
-                                                            v("mser"),
-                                                        ],
-                                                    ),
-                                                ),
+                                                eq(v("off"), int(7)),
                                                 constr(
                                                     0,
                                                     vec![
@@ -1291,9 +1673,319 @@ fn mem_write_fn() -> Uplc {
                                                         v("moam"),
                                                         app(
                                                             v("t64_set"),
-                                                            constr(0, vec![v("mio"), v("off"), v("val")]),
+                                                            constr(0, vec![v("mio"), int(7), v("val")]),
                                                         ),
                                                         v("mser"),
+                                                        add(
+                                                            rem(v("mcfg"), int(256)),
+                                                            mul(rem(v("val"), int(8)), int(256)),
+                                                        ),
+                                                        v("mlines"),
+                                                    ],
+                                                ),
+                                                if_(
+                                                    eq(v("off"), int(0x46)),
+                                                    let_many(
+                                                        &[
+                                                            (
+                                                                "nio",
+                                                                app(
+                                                                    v("t64_set"),
+                                                                    constr(
+                                                                        0,
+                                                                        vec![v("mio"), int(0x46), v("val")],
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                            (
+                                                                "noam",
+                                                                app(
+                                                                    v("oam_dma"),
+                                                                    constr(
+                                                                        0,
+                                                                        vec![
+                                                                            v("mem"),
+                                                                            mul(
+                                                                                rem(v("val"), int(240)),
+                                                                                int(256),
+                                                                            ),
+                                                                            v("moam"),
+                                                                        ],
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ],
+                                                        constr(
+                                                            0,
+                                                            vec![
+                                                                v("mvram"),
+                                                                v("mwram"),
+                                                                v("noam"),
+                                                                v("nio"),
+                                                                v("mser"),
+                                                                v("mcfg"),
+                                                                v("mlines"),
+                                                            ],
+                                                        ),
+                                                    ),
+                                                    constr(
+                                                        0,
+                                                        vec![
+                                                            v("mvram"),
+                                                            v("mwram"),
+                                                            v("moam"),
+                                                            app(
+                                                                v("t64_set"),
+                                                                constr(0, vec![v("mio"), v("off"), v("val")]),
+                                                            ),
+                                                            v("mser"),
+                                                            v("mcfg"),
+                                                            v("mlines"),
+                                                        ],
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+}
+
+fn hw_tick_fn() -> Uplc {
+    // Takes `Constr 0 [old_fcyc, old_tcyc, cyc, mem]` -> updated `Mem`
+    lam(
+        "hwp",
+        case_c(
+            v("hwp"),
+            &["old_fcyc", "old_tcyc", "cyc", "mem"],
+            let_many(
+                &[
+                    ("old_ly", quot(v("old_fcyc"), int(456))),
+                    ("raw_fc", add(v("old_fcyc"), v("cyc"))),
+                    (
+                        "new_fc",
+                        if_(
+                            le(int(70224), v("raw_fc")),
+                            sub(v("raw_fc"), int(70224)),
+                            v("raw_fc"),
+                        ),
+                    ),
+                    ("new_ly", quot(v("new_fc"), int(456))),
+                    ("old_dot", rem(v("old_fcyc"), int(456))),
+                    ("new_dot", add(v("old_dot"), v("cyc"))),
+                    (
+                        "line_changed",
+                        if_(eq(v("old_ly"), v("new_ly")), Uplc::Bool(false), Uplc::Bool(true)),
+                    ),
+                    (
+                        "hblank_hit",
+                        if_(
+                            v("line_changed"),
+                            Uplc::Bool(false),
+                            if_(
+                                lt(v("old_ly"), int(144)),
+                                if_(
+                                    lt(v("old_dot"), int(252)),
+                                    le(int(252), v("new_dot")),
+                                    Uplc::Bool(false),
+                                ),
+                                Uplc::Bool(false),
+                            ),
+                        ),
+                    ),
+                ],
+                case_c(
+                    v("mem"),
+                    &["mvram", "mwram", "moam", "mio", "mser", "mcfg", "mlines"],
+                    let_many(
+                        &[
+                            ("tac", quot(v("mcfg"), int(256))),
+                            (
+                                "t_ticks",
+                                if_(
+                                    eq(rem(quot(v("tac"), int(4)), int(2)), int(1)),
+                                    let_(
+                                        "tdiv",
+                                        switch_int(rem(v("tac"), int(4)), 0, 3, &|k| match k {
+                                            0 => int(1024),
+                                            1 => int(16),
+                                            2 => int(64),
+                                            3 => int(256),
+                                            _ => unreachable!(),
+                                        }),
+                                        sub(
+                                            quot(add(v("old_tcyc"), v("cyc")), v("tdiv")),
+                                            quot(v("old_tcyc"), v("tdiv")),
+                                        ),
+                                    ),
+                                    int(0),
+                                ),
+                            ),
+                        ],
+                        if_(
+                            if_(
+                                v("line_changed"),
+                                Uplc::Bool(false),
+                                if_(v("hblank_hit"), Uplc::Bool(false), eq(v("t_ticks"), int(0))),
+                            ),
+                            v("mem"),
+                            let_many(
+                                &[
+                                    (
+                                        "io_tir",
+                                        if_(
+                                            lt(int(0), v("t_ticks")),
+                                            let_many(
+                                                &[
+                                                    ("tima", app(v("t64_get"), constr(0, vec![v("mio"), int(0x05)]))),
+                                                    ("tsum", add(v("tima"), v("t_ticks"))),
+                                                ],
+                                                if_(
+                                                    le(int(256), v("tsum")),
+                                                    let_many(
+                                                        &[
+                                                            ("tma", app(v("t64_get"), constr(0, vec![v("mio"), int(0x06)]))),
+                                                            ("ntima", rem(add(v("tma"), sub(v("tsum"), int(256))), int(256))),
+                                                            ("nio", app(v("t64_set"), constr(0, vec![v("mio"), int(0x05), v("ntima")]))),
+                                                        ],
+                                                        constr(0, vec![v("nio"), int(4)]),
+                                                    ),
+                                                    constr(
+                                                        0,
+                                                        vec![
+                                                            app(v("t64_set"), constr(0, vec![v("mio"), int(0x05), v("tsum")])),
+                                                            int(0),
+                                                        ],
+                                                    ),
+                                                ),
+                                            ),
+                                            constr(0, vec![v("mio"), int(0)]),
+                                        ),
+                                    ),
+                                ],
+                                case_c(
+                                    v("io_tir"),
+                                    &["io1", "t_irq"],
+                                    let_(
+                                        "ppu_res",
+                                        if_(
+                                            if_(v("line_changed"), Uplc::Bool(true), v("hblank_hit")),
+                                            let_(
+                                                "lcdc",
+                                                app(v("t64_get"), constr(0, vec![v("io1"), int(0x40)])),
+                                                if_(
+                                                    le(int(128), v("lcdc")),
+                                                    let_(
+                                                        "stat",
+                                                        app(v("t64_get"), constr(0, vec![v("io1"), int(0x41)])),
+                                                        if_(
+                                                            v("line_changed"),
+                                                            let_many(
+                                                                &[
+                                                                    (
+                                                                        "nlines",
+                                                                        if_(
+                                                                            lt(v("new_ly"), int(144)),
+                                                                            let_many(
+                                                                                &[
+                                                                                    ("scx", app(v("t64_get"), constr(0, vec![v("io1"), int(0x43)]))),
+                                                                                    ("scy", app(v("t64_get"), constr(0, vec![v("io1"), int(0x42)]))),
+                                                                                    ("bgp", app(v("t64_get"), constr(0, vec![v("io1"), int(0x47)]))),
+                                                                                    (
+                                                                                        "lw",
+                                                                                        add(
+                                                                                            add(v("scx"), mul(v("scy"), int(256))),
+                                                                                            add(mul(v("lcdc"), int(65536)), mul(v("bgp"), int(16_777_216))),
+                                                                                        ),
+                                                                                    ),
+                                                                                ],
+                                                                                t256_set_word(v("mlines"), v("new_ly"), v("lw")),
+                                                                            ),
+                                                                            v("mlines"),
+                                                                        ),
+                                                                    ),
+                                                                    (
+                                                                        "vb",
+                                                                        if_(
+                                                                            lt(v("old_ly"), int(144)),
+                                                                            if_(le(int(144), v("new_ly")), int(1), int(0)),
+                                                                            int(0),
+                                                                        ),
+                                                                    ),
+                                                                    ("lyc", app(v("t64_get"), constr(0, vec![v("io1"), int(0x45)]))),
+                                                                    (
+                                                                        "st_trig",
+                                                                        if_(
+                                                                            if_(eq(v("vb"), int(1)), eq(rem(quot(v("stat"), int(16)), int(2)), int(1)), Uplc::Bool(false)),
+                                                                            Uplc::Bool(true),
+                                                                            if_(
+                                                                                if_(eq(v("new_ly"), v("lyc")), eq(rem(quot(v("stat"), int(64)), int(2)), int(1)), Uplc::Bool(false)),
+                                                                                Uplc::Bool(true),
+                                                                                if_(lt(v("new_ly"), int(144)), eq(rem(quot(v("stat"), int(32)), int(2)), int(1)), Uplc::Bool(false)),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ],
+                                                                constr(0, vec![v("nlines"), add(v("vb"), if_(v("st_trig"), int(2), int(0)))]),
+                                                            ),
+                                                            constr(
+                                                                0,
+                                                                vec![
+                                                                    v("mlines"),
+                                                                    if_(eq(rem(quot(v("stat"), int(8)), int(2)), int(1)), int(2), int(0)),
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    constr(0, vec![v("mlines"), int(0)]),
+                                                ),
+                                            ),
+                                            constr(0, vec![v("mlines"), int(0)]),
+                                        ),
+                                        case_c(
+                                            v("ppu_res"),
+                                            &["nlines", "ppu_irq"],
+                                            let_many(
+                                                &[
+                                                    ("irq_mask", add(v("t_irq"), v("ppu_irq"))),
+                                                    (
+                                                        "io2",
+                                                        if_(
+                                                            eq(v("irq_mask"), int(0)),
+                                                            v("io1"),
+                                                            app(
+                                                                v("t64_set"),
+                                                                constr(
+                                                                    0,
+                                                                    vec![
+                                                                        v("io1"),
+                                                                        int(0x0F),
+                                                                        call_or8(
+                                                                            app(v("t64_get"), constr(0, vec![v("io1"), int(0x0F)])),
+                                                                            v("irq_mask"),
+                                                                        ),
+                                                                    ],
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ],
+                                                constr(
+                                                    0,
+                                                    vec![
+                                                        v("mvram"),
+                                                        v("mwram"),
+                                                        v("moam"),
+                                                        v("io2"),
+                                                        v("mser"),
+                                                        v("mcfg"),
+                                                        v("nlines"),
                                                     ],
                                                 ),
                                             ),
@@ -1334,50 +2026,56 @@ fn tile_pixel_at(vram: Uplc, tile_base: Uplc, tile_id: Uplc, tx: Uplc, ty: Uplc)
 }
 
 fn render_frame_fn() -> Uplc {
-    // Takes `Constr 0 [vram, oam, io]` -> 5,760-byte packed 2bpp framebuffer
+    // Takes `Constr 0 [vram, oam, io, line_regs]` -> 5,760-byte packed 2bpp framebuffer
     lam(
         "rfp",
         case_c(
             v("rfp"),
-            &["vram", "oam", "io"],
+            &["vram", "oam", "io", "line_regs"],
             let_many(
                 &[
-                    ("lcdc", app(v("t64_get"), constr(0, vec![v("io"), int(0x40)]))),
-                    ("scy", app(v("t64_get"), constr(0, vec![v("io"), int(0x42)]))),
-                    ("scx", app(v("t64_get"), constr(0, vec![v("io"), int(0x43)]))),
-                    ("bgp", app(v("t64_get"), constr(0, vec![v("io"), int(0x47)]))),
+                    ("f_lcdc", app(v("t64_get"), constr(0, vec![v("io"), int(0x40)]))),
+                    ("f_scy", app(v("t64_get"), constr(0, vec![v("io"), int(0x42)]))),
+                    ("f_scx", app(v("t64_get"), constr(0, vec![v("io"), int(0x43)]))),
+                    ("f_bgp", app(v("t64_get"), constr(0, vec![v("io"), int(0x47)]))),
                     ("obp0", app(v("t64_get"), constr(0, vec![v("io"), int(0x48)]))),
                     ("obp1", app(v("t64_get"), constr(0, vec![v("io"), int(0x49)]))),
                     ("wy", app(v("t64_get"), constr(0, vec![v("io"), int(0x4A)]))),
                     ("wx", app(v("t64_get"), constr(0, vec![v("io"), int(0x4B)]))),
+                    ("wx_s", sub(v("wx"), int(7))),
                 ],
                 if_(
-                    lt(v("lcdc"), int(128)),
+                    lt(v("f_lcdc"), int(128)),
                     bytes(vec![0u8; GB_FRAMEBUFFER_BYTES]),
-                    let_many(
-                        &[
-                            ("bg_en", eq(rem(v("lcdc"), int(2)), int(1))),
-                            ("obj_en", eq(rem(quot(v("lcdc"), int(2)), int(2)), int(1))),
-                            ("obj_h", if_(eq(rem(quot(v("lcdc"), int(4)), int(2)), int(1)), int(16), int(8))),
-                            ("bg_map", if_(eq(rem(quot(v("lcdc"), int(8)), int(2)), int(1)), int(0x1C00), int(0x1800))),
-                            ("tile_u", if_(eq(rem(quot(v("lcdc"), int(16)), int(2)), int(1)), int(0), int(1))),
-                            ("win_en", eq(rem(quot(v("lcdc"), int(32)), int(2)), int(1))),
-                            ("win_map", if_(eq(rem(quot(v("lcdc"), int(64)), int(2)), int(1)), int(0x1C00), int(0x1800))),
-                            ("wx_s", sub(v("wx"), int(7))),
-                        ],
-                        let_(
-                            "render_chunk",
-                            lam(
-                                "rcp",
-                                case_c(
-                                    v("rcp"),
-                                    &["ystart", "ycount"],
-                                    z_loop(
-                                        "yloop",
-                                        &["yy", "rem_rows", "fb_acc"],
-                                        if_(
-                                            le(v("rem_rows"), int(0)),
-                                            v("fb_acc"),
+                    let_(
+                        "render_chunk",
+                        lam(
+                            "rcp",
+                            case_c(
+                                v("rcp"),
+                                &["ystart", "ycount"],
+                                z_loop(
+                                    "yloop",
+                                    &["yy", "rem_rows", "fb_acc"],
+                                    if_(
+                                        le(v("rem_rows"), int(0)),
+                                        v("fb_acc"),
+                                        let_many(
+                                            &[
+                                                ("lw", t256_get_word(v("line_regs"), v("yy"))),
+                                                ("no_lw", eq(v("lw"), int(0))),
+                                                ("scx", if_(v("no_lw"), v("f_scx"), rem(v("lw"), int(256)))),
+                                                ("scy", if_(v("no_lw"), v("f_scy"), rem(quot(v("lw"), int(256)), int(256)))),
+                                                ("lcdc", if_(v("no_lw"), v("f_lcdc"), rem(quot(v("lw"), int(65536)), int(256)))),
+                                                ("bgp", if_(v("no_lw"), v("f_bgp"), quot(v("lw"), int(16_777_216)))),
+                                                ("bg_en", eq(rem(v("lcdc"), int(2)), int(1))),
+                                                ("obj_en", eq(rem(quot(v("lcdc"), int(2)), int(2)), int(1))),
+                                                ("obj_h", if_(eq(rem(quot(v("lcdc"), int(4)), int(2)), int(1)), int(16), int(8))),
+                                                ("bg_map", if_(eq(rem(quot(v("lcdc"), int(8)), int(2)), int(1)), int(0x1C00), int(0x1800))),
+                                                ("tile_u", if_(eq(rem(quot(v("lcdc"), int(16)), int(2)), int(1)), int(0), int(1))),
+                                                ("win_en", eq(rem(quot(v("lcdc"), int(32)), int(2)), int(1))),
+                                                ("win_map", if_(eq(rem(quot(v("lcdc"), int(64)), int(2)), int(1)), int(0x1C00), int(0x1800))),
+                                            ],
                                             let_(
                                                 "row_sprites",
                                                 if_(
@@ -1606,19 +2304,19 @@ fn render_frame_fn() -> Uplc {
                                                 ),
                                             ),
                                         ),
-                                        &[sub(add(v("ystart"), v("ycount")), int(1)), v("ycount"), bytes(vec![])],
                                     ),
+                                    &[sub(add(v("ystart"), v("ycount")), int(1)), v("ycount"), bytes(vec![])],
                                 ),
                             ),
-                            // Concatenate 4 chunks of 36 scanlines each (= 144 rows) cleanly.
+                        ),
+                        // Concatenate 4 chunks of 36 scanlines each (= 144 rows) cleanly.
+                        app_bs(
+                            app(v("render_chunk"), constr(0, vec![int(0), int(36)])),
                             app_bs(
-                                app(v("render_chunk"), constr(0, vec![int(0), int(36)])),
+                                app(v("render_chunk"), constr(0, vec![int(36), int(36)])),
                                 app_bs(
-                                    app(v("render_chunk"), constr(0, vec![int(36), int(36)])),
-                                    app_bs(
-                                        app(v("render_chunk"), constr(0, vec![int(72), int(36)])),
-                                        app(v("render_chunk"), constr(0, vec![int(108), int(36)])),
-                                    ),
+                                    app(v("render_chunk"), constr(0, vec![int(72), int(36)])),
+                                    app(v("render_chunk"), constr(0, vec![int(108), int(36)])),
                                 ),
                             ),
                         ),
@@ -1630,13 +2328,32 @@ fn render_frame_fn() -> Uplc {
 }
 
 // =========================================================================
-// Main Pure UPLC Game Boy Builder (`build_gameboy_uplc`)
+// Main Pure UPLC Game Boy Builders (Batch + Interactive State-Transition)
 // =========================================================================
 
 pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> Uplc {
-    // Trim trailing zeroes only beyond minimum ROM area if huge, keep exact up to 32768
-    let max_rom = rom.len().min(32768);
-    let mut trimmed_end = max_rom;
+    build_gb_system_uplc(rom, false, frames, joypad, render)
+}
+
+/// Pure UPLC 1.1.0 interactive Game Boy module returning:
+///   `Constr 0 [init_state, step_fn, render_fn]`
+/// where:
+///   - `step_fn(Constr 0 [state, joypad, max_cycles]) -> next_state`
+///   - `render_fn(state) -> ByteString(5760)` (160x144 2bpp packed DMG frame)
+pub fn build_interactive_gameboy_uplc(rom: &[u8]) -> Uplc {
+    build_gb_system_uplc(rom, true, 1, 0, true)
+}
+
+fn build_gb_system_uplc(
+    rom: &[u8],
+    interactive: bool,
+    frames: u32,
+    joypad: u8,
+    render: bool,
+) -> Uplc {
+    let rom_banks = ((rom.len().max(32768) + 16383) / 16384) as i64;
+    let has_mbc = rom.len() > 32768 || rom.get(0x147).copied().unwrap_or(0) != 0;
+    let mut trimmed_end = rom.len();
     while trimmed_end > 0 && rom[trimmed_end - 1] == 0 {
         trimmed_end -= 1;
     }
@@ -1646,6 +2363,7 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
 
     let z8 = constr(0, vec![int(0); 8]);
     let z64 = constr(0, vec![v("z8"); 8]);
+    let z256 = constr(0, vec![v("z64"); 4]);
     let z512 = constr(0, vec![v("z64"); 8]);
     let z2048 = constr(0, vec![v("z512"); 4]);
 
@@ -1662,7 +2380,12 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                 v("mem_read"),
                 constr(
                     0,
-                    vec![v("mem"), v("div_ly"), add(mul(v("h"), int(256)), v("l"))],
+                    vec![
+                        v("mem"),
+                        v("div_ly"),
+                        v("joypad"),
+                        add(mul(v("h"), int(256)), v("l")),
+                    ],
                 ),
             ),
             7 => v("a"),
@@ -1670,7 +2393,7 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
         })
     };
 
-    // Helpers for continuing cpu_loop with VBlank / frame wrap updates
+    // Helpers for continuing cpu_loop with Timer / STAT / LYC / VBlank / scanline latch updates
     let cont_full = |a: Uplc,
                      f: Uplc,
                      b: Uplc,
@@ -1684,64 +2407,41 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                      ctrl: Uplc,
                      cyc: Uplc,
                      mem: Uplc| {
-        let_(
-            "mc_fcyc",
-            add(v("frame_cyc"), cyc.clone()),
-            let_(
-                "mc_mem2",
-                if_(
-                    lt(v("frame_cyc"), int(65664)),
-                    if_(
-                        le(int(65664), v("mc_fcyc")),
-                        case_c(
-                            mem.clone(),
-                            &["mv", "mw", "mo", "mi", "ms"],
-                            let_(
-                                "old_if",
-                                app(v("t64_get"), constr(0, vec![v("mi"), int(0x0F)])),
-                                let_(
-                                    "nif",
-                                    call_or8(v("old_if"), int(1)),
-                                    constr(
-                                        0,
-                                        vec![
-                                            v("mv"),
-                                            v("mw"),
-                                            v("mo"),
-                                            app(v("t64_set"), constr(0, vec![v("mi"), int(0x0F), v("nif")])),
-                                            v("ms"),
-                                        ],
-                                    ),
-                                ),
-                            ),
-                        ),
-                        mem.clone(),
+        let_many(
+            &[
+                ("mc_fcyc", add(v("frame_cyc"), cyc.clone())),
+                (
+                    "mc_mem2",
+                    app(
+                        v("hw_tick"),
+                        constr(0, vec![v("frame_cyc"), v("total_cyc"), cyc.clone(), mem]),
                     ),
-                    mem,
                 ),
-                apps(
-                    v("cpu"),
-                    &[
-                        a,
-                        f,
-                        b,
-                        c,
-                        d,
-                        e,
-                        h,
-                        l,
-                        sp,
-                        pc,
-                        ctrl,
-                        if_(
-                            le(int(70224), v("mc_fcyc")),
-                            sub(v("mc_fcyc"), int(70224)),
-                            v("mc_fcyc"),
-                        ),
-                        add(v("total_cyc"), cyc),
-                        v("mc_mem2"),
-                    ],
-                ),
+            ],
+            apps(
+                v("cpu"),
+                &[
+                    v("joypad"),
+                    v("target_cyc"),
+                    a,
+                    f,
+                    b,
+                    c,
+                    d,
+                    e,
+                    h,
+                    l,
+                    sp,
+                    pc,
+                    ctrl,
+                    if_(
+                        le(int(70224), v("mc_fcyc")),
+                        sub(v("mc_fcyc"), int(70224)),
+                        v("mc_fcyc"),
+                    ),
+                    add(v("total_cyc"), cyc),
+                    v("mc_mem2"),
+                ],
             ),
         )
     };
@@ -1788,15 +2488,18 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
     };
 
     // Helper expressions for bus read relative to PC / SP
-    let rd = |addr: Uplc| app(v("mem_read"), constr(0, vec![v("mem"), v("div_ly"), addr]));
+    let rd = |addr: Uplc| app(v("mem_read"), constr(0, vec![v("mem"), v("div_ly"), v("joypad"), addr]));
     let rd16 = |addr: Uplc| {
         let_(
             "r16a",
             addr,
             add(
-                app(v("mem_read"), constr(0, vec![v("mem"), v("div_ly"), v("r16a")])),
+                app(v("mem_read"), constr(0, vec![v("mem"), v("div_ly"), v("joypad"), v("r16a")])),
                 mul(
-                    app(v("mem_read"), constr(0, vec![v("mem"), v("div_ly"), wrap16(add(v("r16a"), int(1)))])),
+                    app(
+                        v("mem_read"),
+                        constr(0, vec![v("mem"), v("div_ly"), v("joypad"), wrap16(add(v("r16a"), int(1)))]),
+                    ),
                     int(256),
                 ),
             ),
@@ -2402,17 +3105,38 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
         ),
     );
 
-    // Top of cpu_loop body: check target cycles, interrupts, HALT skip, else opcode
-    let cpu_body = if_(
-        le(v("target_cyc"), v("total_cyc")),
+    let exit_expr = if interactive {
+        constr(
+            0,
+            vec![
+                v("a"),
+                v("f"),
+                v("b"),
+                v("c"),
+                v("d"),
+                v("e"),
+                v("h"),
+                v("l"),
+                v("sp"),
+                v("pc"),
+                v("ctrl"),
+                v("frame_cyc"),
+                v("total_cyc"),
+                v("mem"),
+            ],
+        )
+    } else {
         case_c(
             v("mem"),
-            &["fvram", "fwram", "foam", "fio", "fser"],
+            &["fvram", "fwram", "foam", "fio", "fser", "fcfg", "flines"],
             constr(
                 0,
                 vec![
                     if render {
-                        app(v("render_frame"), constr(0, vec![v("fvram"), v("foam"), v("fio")]))
+                        app(
+                            v("render_frame"),
+                            constr(0, vec![v("fvram"), v("foam"), v("fio"), v("flines")]),
+                        )
                     } else {
                         bytes(vec![])
                     },
@@ -2430,16 +3154,41 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                     v("total_cyc"),
                 ],
             ),
-        ),
-        let_(
-            "div_ly",
-            add(
-                mul(rem(quot(v("total_cyc"), int(256)), int(256)), int(256)),
-                quot(v("frame_cyc"), int(456)),
-            ),
+        )
+    };
+
+    // Exact 4 T-cycle HALT cadence so Timer, LYC, HBlank STAT, and VBlank interrupts fire accurately
+    // and interactive per-cycle granularity stays identical to batch mode.
+    let halt_step_expr = cont_full(
+        v("a"), v("f"), v("b"), v("c"), v("d"), v("e"), v("h"), v("l"), v("sp"),
+        v("pc"), v("ctrl"), int(4), v("mem"),
+    );
+
+    // Top of cpu_loop body: check target cycles, interrupts, HALT, else opcode
+    let cpu_body = if_(
+        le(v("target_cyc"), v("total_cyc")),
+        exit_expr,
+        let_many(
+            &[
+                ("div_v", rem(quot(v("total_cyc"), int(256)), int(256))),
+                ("ly_v", quot(v("frame_cyc"), int(456))),
+                ("dot_v", rem(v("frame_cyc"), int(456))),
+                (
+                    "mode_v",
+                    if_(
+                        le(int(144), v("ly_v")),
+                        int(1),
+                        if_(lt(v("dot_v"), int(80)), int(2), if_(lt(v("dot_v"), int(252)), int(3), int(0))),
+                    ),
+                ),
+                (
+                    "div_ly",
+                    add(add(mul(v("div_v"), int(1024)), mul(v("ly_v"), int(4))), v("mode_v")),
+                ),
+            ],
             case_c(
                 v("mem"),
-                &["ivram", "iwram", "ioam", "iio", "iser"],
+                &["ivram", "iwram", "ioam", "iio", "iser", "icfg", "ilines"],
                 let_many(
                     &[
                         ("ie_v", app(v("t64_get"), constr(0, vec![v("iio"), int(0xFF)]))),
@@ -2450,26 +3199,7 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                         eq(v("pend"), int(0)),
                         if_(
                             eq(rem(v("ctrl"), int(2)), int(1)),
-                            // Fast-forward idle HALT cleanly to next VBlank (65664) or frame wrap (70224) or target_cyc
-                            let_many(
-                                &[
-                                    (
-                                        "to_vb",
-                                        if_(
-                                            lt(v("frame_cyc"), int(65664)),
-                                            sub(int(65664), v("frame_cyc")),
-                                            sub(int(70224), v("frame_cyc")),
-                                        ),
-                                    ),
-                                    ("to_end", sub(v("target_cyc"), v("total_cyc"))),
-                                    ("raw_sk", if_(le(v("to_vb"), v("to_end")), v("to_vb"), v("to_end"))),
-                                    ("sk", if_(le(v("raw_sk"), int(4)), int(4), v("raw_sk"))),
-                                ],
-                                cont_full(
-                                    v("a"), v("f"), v("b"), v("c"), v("d"), v("e"), v("h"), v("l"), v("sp"),
-                                    v("pc"), v("ctrl"), v("sk"), v("mem"),
-                                ),
-                            ),
+                            halt_step_expr,
                             exec_opcode.clone(),
                         ),
                         // Pending interrupt != 0
@@ -2506,6 +3236,8 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                                                 v("ioam"),
                                                 app(v("t64_set"), constr(0, vec![v("iio"), int(0x0F), v("nif")])),
                                                 v("iser"),
+                                                v("icfg"),
+                                                v("ilines"),
                                             ],
                                         ),
                                     ),
@@ -2541,13 +3273,110 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
         s(io2, 0x49, 0xFF)
     };
 
+    let final_body = if interactive {
+        let init_state = constr(
+            0,
+            vec![
+                int(0x01), // A
+                int(0xB0), // F
+                int(0x00), // B
+                int(0x13), // C
+                int(0x00), // D
+                int(0xD8), // E
+                int(0x01), // H
+                int(0x4D), // L
+                int(0xFFFE),
+                int(0x0100),
+                int(0),    // ctrl: ime=0, halt=0
+                int(0),    // frame_cyc
+                int(0),    // total_cyc
+                v("init_mem"),
+            ],
+        );
+        let step_fn = lam(
+            "pkt",
+            case_c(
+                v("pkt"),
+                &["st", "jp", "mc"],
+                case_c(
+                    v("st"),
+                    &[
+                        "a", "f", "b", "c", "d", "e", "h", "l", "sp", "pc", "ctrl", "frame_cyc",
+                        "total_cyc", "mem",
+                    ],
+                    apps(
+                        v("cpu_fn"),
+                        &[
+                            v("jp"),
+                            add(v("total_cyc"), v("mc")),
+                            v("a"),
+                            v("f"),
+                            v("b"),
+                            v("c"),
+                            v("d"),
+                            v("e"),
+                            v("h"),
+                            v("l"),
+                            v("sp"),
+                            v("pc"),
+                            v("ctrl"),
+                            v("frame_cyc"),
+                            v("total_cyc"),
+                            v("mem"),
+                        ],
+                    ),
+                ),
+            ),
+        );
+        let render_fn = lam(
+            "st",
+            case_c(
+                v("st"),
+                &[
+                    "a", "f", "b", "c", "d", "e", "h", "l", "sp", "pc", "ctrl", "frame_cyc",
+                    "total_cyc", "mem",
+                ],
+                case_c(
+                    v("mem"),
+                    &["fvram", "fwram", "foam", "fio", "fser", "fcfg", "flines"],
+                    app(
+                        v("render_frame"),
+                        constr(0, vec![v("fvram"), v("foam"), v("fio"), v("flines")]),
+                    ),
+                ),
+            ),
+        );
+        constr(0, vec![init_state, step_fn, render_fn])
+    } else {
+        apps(
+            v("cpu_fn"),
+            &[
+                int(joypad as i64),
+                int(target_cycles),
+                int(0x01), // A
+                int(0xB0), // F
+                int(0x00), // B
+                int(0x13), // C
+                int(0x00), // D
+                int(0xD8), // E
+                int(0x01), // H
+                int(0x4D), // L
+                int(0xFFFE),
+                int(0x0100),
+                int(0),    // ctrl: ime=0, halt=0
+                int(0),    // frame_cyc
+                int(0),    // total_cyc
+                v("init_mem"),
+            ],
+        )
+    };
+
     let_many(
         &[
             ("z", z_comb()),
             ("rom", bytes(rom_const)),
             ("rom_len", int(rom_len)),
-            ("joypad", int(joypad as i64)),
-            ("target_cyc", int(target_cycles)),
+            ("rom_banks", int(rom_banks)),
             ("and_lut", bytes(make_nibble_lut(0))),
             ("or_lut", bytes(make_nibble_lut(1))),
             ("xor_lut", bytes(make_nibble_lut(2))),
@@ -2555,6 +3384,7 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
             ("pow4_bs", bytes(vec![1, 4, 16, 64])),
             ("z8", z8),
             ("z64", z64),
+            ("z256", z256),
             ("z512", z512),
             ("z2048", z2048),
             ("and8", make_bit_helper("and_lut")),
@@ -2563,6 +3393,8 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
             ("word_set", word_set_fn()),
             ("t8_get", t8_get_fn()),
             ("t8_set", t8_set_fn()),
+            ("t64_get_word_fn", t64_get_word_fn()),
+            ("t64_set_word_fn", t64_set_word_fn()),
             ("t64_get", t64_get_byte_fn()),
             ("t64_set", t64_set_byte_fn()),
             ("t2048_get", t2048_get_byte_fn()),
@@ -2572,18 +3404,32 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
             ("daa_exec", daa_exec_fn()),
             ("mem_read", mem_read_fn()),
             ("oam_dma", oam_dma_fn()),
-            ("mem_write", mem_write_fn()),
+            ("mem_write", mem_write_fn(has_mbc)),
+            ("hw_tick", hw_tick_fn()),
             ("render_frame", if render { render_frame_fn() } else { unit() }),
             ("init_io", init_io),
             (
                 "init_mem",
-                constr(0, vec![v("z2048"), v("z2048"), v("z64"), v("init_io"), bytes(vec![])]),
+                constr(
+                    0,
+                    vec![
+                        v("z2048"),
+                        v("z2048"),
+                        v("z64"),
+                        v("init_io"),
+                        bytes(vec![]),
+                        int(1), // hw_cfg: rom_bank = 1, tac = 0
+                        v("z256"),
+                    ],
+                ),
             ),
             (
                 "cpu_fn",
                 z_fn(
                     "cpu",
                     &[
+                        "joypad",
+                        "target_cyc",
                         "a",
                         "f",
                         "b",
@@ -2603,789 +3449,8 @@ pub fn build_gameboy_uplc(rom: &[u8], frames: u32, joypad: u8, render: bool) -> 
                 ),
             ),
         ],
-        apps(
-            v("cpu_fn"),
-            &[
-                int(0x01), // A
-                int(0xB0), // F
-                int(0x00), // B
-                int(0x13), // C
-                int(0x00), // D
-                int(0xD8), // E
-                int(0x01), // H
-                int(0x4D), // L
-                int(0xFFFE),
-                int(0x0100),
-                int(0),    // ctrl: ime=0, halt=0
-                int(0),    // frame_cyc
-                int(0),    // total_cyc
-                v("init_mem"),
-            ],
-        ),
+        final_body,
     )
-}
-
-// =========================================================================
-// Miniature Sharp LR35902 Assembler & Built-in Real DMG ROMs
-// =========================================================================
-
-pub struct GbAsm {
-    buf: Vec<u8>,
-    written: Vec<bool>,
-    labels: BTreeMap<String, usize>,
-    fixups_u16: Vec<(usize, String)>,
-    fixups_i8: Vec<(usize, String)>,
-}
-
-impl GbAsm {
-    pub fn new(size: usize) -> Self {
-        Self {
-            buf: vec![0u8; size],
-            written: vec![false; size],
-            labels: BTreeMap::new(),
-            fixups_u16: Vec::new(),
-            fixups_i8: Vec::new(),
-        }
-    }
-
-    pub fn at(mut self, addr: usize, f: impl FnOnce(&mut AsmCursor<'_>)) -> Self {
-        let mut cur = AsmCursor { asm: &mut self, pc: addr };
-        f(&mut cur);
-        self
-    }
-
-    pub fn place_bytes(mut self, addr: usize, data: &[u8]) -> Self {
-        for (i, &byte) in data.iter().enumerate() {
-            assert!(
-                !self.written[addr + i],
-                "ROM address overlap at 0x{:04X}",
-                addr + i
-            );
-            self.written[addr + i] = true;
-            self.buf[addr + i] = byte;
-        }
-        self
-    }
-
-    pub fn finish_dmg_rom(mut self, title: &str) -> Vec<u8> {
-        for (pos, name) in &self.fixups_u16 {
-            let target = *self
-                .labels
-                .get(name)
-                .unwrap_or_else(|| panic!("missing label '{name}'"));
-            self.buf[*pos] = (target & 0xFF) as u8;
-            self.buf[*pos + 1] = ((target >> 8) & 0xFF) as u8;
-        }
-        for (pos, name) in &self.fixups_i8 {
-            let target = *self
-                .labels
-                .get(name)
-                .unwrap_or_else(|| panic!("missing label '{name}'"));
-            let rel = (target as isize) - ((*pos as isize) + 1);
-            assert!(
-                (-128..=127).contains(&rel),
-                "jr target '{name}' out of range: {rel}"
-            );
-            self.buf[*pos] = rel as i8 as u8;
-        }
-        // Official Nintendo logo bytes at 0x0104..0x0133
-        const NINTENDO_LOGO: [u8; 48] = [
-            0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C,
-            0x00, 0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6,
-            0xDD, 0xDD, 0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC,
-            0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
-        ];
-        self.buf[0x0104..0x0134].copy_from_slice(&NINTENDO_LOGO);
-        let tb = title.as_bytes();
-        let tlen = tb.len().min(16);
-        self.buf[0x0134..0x0134 + tlen].copy_from_slice(&tb[..tlen]);
-        let mut hchk = 0u8;
-        for &b in &self.buf[0x0134..=0x014C] {
-            hchk = hchk.wrapping_sub(b).wrapping_sub(1);
-        }
-        self.buf[0x014D] = hchk;
-        let gchk: u16 = self
-            .buf
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != 0x014E && i != 0x014F)
-            .fold(0u16, |acc, (_, &b)| acc.wrapping_add(b as u16));
-        self.buf[0x014E] = (gchk >> 8) as u8;
-        self.buf[0x014F] = (gchk & 0xFF) as u8;
-        self.buf
-    }
-}
-
-pub struct AsmCursor<'a> {
-    asm: &'a mut GbAsm,
-    pc: usize,
-}
-
-#[allow(dead_code)]
-impl<'a> AsmCursor<'a> {
-    pub fn label(&mut self, name: &str) {
-        self.asm.labels.insert(name.to_string(), self.pc);
-    }
-    pub fn b(&mut self, byte: u8) {
-        assert!(
-            !self.asm.written[self.pc],
-            "ROM code overlap at 0x{:04X}",
-            self.pc
-        );
-        self.asm.written[self.pc] = true;
-        self.asm.buf[self.pc] = byte;
-        self.pc += 1;
-    }
-    pub fn u16(&mut self, val: u16) {
-        self.b((val & 0xFF) as u8);
-        self.b((val >> 8) as u8);
-    }
-    pub fn bytes(&mut self, xs: &[u8]) {
-        for &x in xs {
-            self.b(x);
-        }
-    }
-    pub fn nop(&mut self) {
-        self.b(0x00);
-    }
-    pub fn halt(&mut self) {
-        self.b(0x76);
-    }
-    pub fn di(&mut self) {
-        self.b(0xF3);
-    }
-    pub fn ei(&mut self) {
-        self.b(0xFB);
-    }
-    pub fn ret(&mut self) {
-        self.b(0xC9);
-    }
-    pub fn reti(&mut self) {
-        self.b(0xD9);
-    }
-    pub fn jp_lbl(&mut self, lbl: &str) {
-        self.b(0xC3);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn jp_cc_lbl(&mut self, op: u8, lbl: &str) {
-        self.b(op);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn jr_lbl(&mut self, lbl: &str) {
-        self.b(0x18);
-        self.asm.fixups_i8.push((self.pc, lbl.to_string()));
-        self.b(0);
-    }
-    pub fn jr_cc_lbl(&mut self, op: u8, lbl: &str) {
-        self.b(op);
-        self.asm.fixups_i8.push((self.pc, lbl.to_string()));
-        self.b(0);
-    }
-    pub fn call_lbl(&mut self, lbl: &str) {
-        self.b(0xCD);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn ld_a_n(&mut self, n: u8) {
-        self.bytes(&[0x3E, n]);
-    }
-    pub fn ld_b_n(&mut self, n: u8) {
-        self.bytes(&[0x06, n]);
-    }
-    pub fn ld_c_n(&mut self, n: u8) {
-        self.bytes(&[0x0E, n]);
-    }
-    pub fn ld_bc_nn(&mut self, v: u16) {
-        self.b(0x01);
-        self.u16(v);
-    }
-    pub fn ld_de_nn(&mut self, v: u16) {
-        self.b(0x11);
-        self.u16(v);
-    }
-    pub fn ld_hl_nn(&mut self, v: u16) {
-        self.b(0x21);
-        self.u16(v);
-    }
-    pub fn ld_sp_nn(&mut self, v: u16) {
-        self.b(0x31);
-        self.u16(v);
-    }
-    pub fn ld_bc_lbl(&mut self, lbl: &str) {
-        self.b(0x01);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn ld_de_lbl(&mut self, lbl: &str) {
-        self.b(0x11);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn ld_hl_lbl(&mut self, lbl: &str) {
-        self.b(0x21);
-        self.asm.fixups_u16.push((self.pc, lbl.to_string()));
-        self.u16(0);
-    }
-    pub fn ldh_out(&mut self, port: u8) {
-        self.bytes(&[0xE0, port]);
-    }
-    pub fn ldh_in(&mut self, port: u8) {
-        self.bytes(&[0xF0, port]);
-    }
-    pub fn ld_a16_a(&mut self, addr: u16) {
-        self.b(0xEA);
-        self.u16(addr);
-    }
-    pub fn ld_a_a16(&mut self, addr: u16) {
-        self.b(0xFA);
-        self.u16(addr);
-    }
-}
-
-/// Converts 8x8 ASCII art (`'.'`=0, `'+'`=1, `'o'`=2, `'#'`=3) into 16-byte Game Boy 2bpp tile.
-fn tile_2bpp(rows: [&str; 8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for (r, row) in rows.iter().enumerate() {
-        let mut lo = 0u8;
-        let mut hi = 0u8;
-        for (c, ch) in row.bytes().take(8).enumerate() {
-            let col = match ch {
-                b'.' | b' ' => 0u8,
-                b'+' => 1u8,
-                b'o' => 2u8,
-                _ => 3u8,
-            };
-            let bit = 7 - c;
-            lo |= (col & 1) << bit;
-            hi |= ((col >> 1) & 1) << bit;
-        }
-        out[r * 2] = lo;
-        out[r * 2 + 1] = hi;
-    }
-    out
-}
-
-/// Real 32 KB Sharp LR35902 animated demo ROM ("UPLC BOY") exercising BG scrolling,
-/// Window HUD, VBlank IRQ, WRAM sprite physics, OAM DMA, and serial output.
-pub fn build_demo_rom() -> Vec<u8> {
-    let mut tiles = Vec::new();
-    // Tile 0: Blank
-    tiles.extend_from_slice(&[0u8; 16]);
-    // Tile 1: Scrolling star/dot pattern (background texture in shade 1 & 2)
-    tiles.extend_from_slice(&tile_2bpp([
-        "........",
-        ".+......",
-        "...o....",
-        "........",
-        ".....+..",
-        ".......o",
-        "..+.....",
-        "........",
-    ]));
-    // Tile 2: Checker brick border
-    tiles.extend_from_slice(&tile_2bpp([
-        "########",
-        "#oo++oo#",
-        "#o++++o#",
-        "#++++++#",
-        "#++oo++#",
-        "#o++++o#",
-        "#oooooo#",
-        "########",
-    ]));
-    // Tile 3: Horizontal bar / divider
-    tiles.extend_from_slice(&tile_2bpp([
-        "########",
-        "oooooooo",
-        "++++++++",
-        "........",
-        "........",
-        "........",
-        "++++++++",
-        "########",
-    ]));
-    // Tile 4: Sprite 0 - Space Invader (2bpp)
-    tiles.extend_from_slice(&tile_2bpp([
-        "..#..#..",
-        ".#oooo#.",
-        "###oo###",
-        "##.##.##",
-        "########",
-        ".##oo##.",
-        "#......#",
-        ".#....#.",
-    ]));
-    // Tile 5: Sprite 1 - Star / Orb
-    tiles.extend_from_slice(&tile_2bpp([
-        "...##...",
-        "..#oo#..",
-        ".##++##.",
-        "###oo###",
-        "##+oo+##",
-        ".##++##.",
-        "..#oo#..",
-        "...##...",
-    ]));
-    // Tiles 6..21: Bold 8x8 Pixel Font ('U','P','L','C','B','O','Y','J','I','T','1','.','0','-','D','M','G')
-    let glyphs: [[&str; 8]; 17] = [
-        // 6: U
-        ["##....##", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.", "........"],
-        // 7: P
-        ["#######.", "##....##", "##....##", "#######.", "##......", "##......", "##......", "........"],
-        // 8: L
-        ["##......", "##......", "##......", "##......", "##......", "##......", "########", "........"],
-        // 9: C
-        [".######.", "##....##", "##......", "##......", "##......", "##....##", ".######.", "........"],
-        // 10: B
-        ["#######.", "##....##", "##....##", "#######.", "##....##", "##....##", "#######.", "........"],
-        // 11: O
-        [".######.", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.", "........"],
-        // 12: Y
-        ["##....##", "##....##", ".##..##.", "..####..", "...##...", "...##...", "...##...", "........"],
-        // 13: J
-        ["..######", ".....##.", ".....##.", ".....##.", "##...##.", "##...##.", ".#####..", "........"],
-        // 14: I
-        [".######.", "...##...", "...##...", "...##...", "...##...", "...##...", ".######.", "........"],
-        // 15: T
-        ["########", "...##...", "...##...", "...##...", "...##...", "...##...", "...##...", "........"],
-        // 16: 1
-        ["...##...", "..###...", "...##...", "...##...", "...##...", "...##...", ".######.", "........"],
-        // 17: .
-        ["........", "........", "........", "........", "........", "..##....", "..##....", "........"],
-        // 18: 0
-        [".######.", "##...###", "##..#.##", "##.#..##", "###...##", "##....##", ".######.", "........"],
-        // 19: -
-        ["........", "........", "........", ".######.", "........", "........", "........", "........"],
-        // 20: D
-        ["######..", "##...##.", "##....##", "##....##", "##....##", "##...##.", "######..", "........"],
-        // 21: M
-        ["##....##", "###..###", "########", "##.##.##", "##....##", "##....##", "##....##", "........"],
-        // 22: G
-        [".######.", "##....##", "##......", "##..####", "##....##", "##....##", ".######.", "........"],
-    ];
-    for g in &glyphs {
-        tiles.extend_from_slice(&tile_2bpp(*g));
-    }
-
-    // Window tilemap (4 rows x 20 cols at 0x9C00):
-    // Row 0: divider bars (tile 3)
-    // Row 1: "    U P L C  B O Y    " (tiles: 2, 0, U(6),P(7),L(8),C(9), 0, B(10),O(11),Y(12), ...)
-    // Row 2: "   D M G - 0 1  J I T "
-    // Row 3: brick border (tile 2)
-    let win_row0: [u8; 20] = [3; 20];
-    let win_row1: [u8; 20] = [2, 0, 0, 6, 7, 8, 9, 0, 10, 11, 12, 0, 13, 14, 15, 0, 0, 0, 0, 2];
-    let win_row2: [u8; 20] = [2, 0, 0, 20, 21, 22, 19, 18, 16, 0, 16, 17, 16, 17, 18, 0, 0, 0, 0, 2];
-    let win_row3: [u8; 20] = [2; 20];
-    let mut win_rows = [0u8; 128];
-    win_rows[0..20].copy_from_slice(&win_row0);
-    win_rows[32..52].copy_from_slice(&win_row1);
-    win_rows[64..84].copy_from_slice(&win_row2);
-    win_rows[96..116].copy_from_slice(&win_row3);
-
-    // Initial WRAM sprite table at 0x0500 (copied to 0xC100, then OAM DMA -> 0xFE00)
-    // State at 0xC000: frame_lo, vx0, vy0, vx1, vy1, vx2, vy2, vx3, vy3
-    // Sprites (0..3) at 0xC100: [y, x, tile, attr]
-    let init_oam: [u8; 16] = [
-        40, 32, 4, 0x00,  // Sprite 0: Invader, OBP0
-        72, 110, 5, 0x10, // Sprite 1: Star, OBP1
-        56, 76, 4, 0x10,  // Sprite 2: Invader, OBP1
-        88, 52, 5, 0x00,  // Sprite 3: Star, OBP0
-    ];
-    let init_vel: [u8; 8] = [
-        1, 1,       // Sprite 0: (+1, +1)
-        0xFE, 1,    // Sprite 1: (-2, +1)
-        1, 0xFF,    // Sprite 2: (+1, -1)
-        0xFF, 0xFE, // Sprite 3: (-1, -2)
-    ];
-
-    GbAsm::new(0x1000)
-        // VBlank ISR at 0x0040
-        .at(0x0040, |c| {
-            c.bytes(&[0xF5, 0xC5, 0xD5, 0xE5]); // PUSH AF, BC, DE, HL
-            c.call_lbl("vblank_tick");
-            c.bytes(&[0xE1, 0xD1, 0xC1, 0xF1]); // POP HL, DE, BC, AF
-            c.reti();
-        })
-        // Entry at 0x0100
-        .at(0x0100, |c| {
-            c.nop();
-            c.jp_lbl("start");
-        })
-        .at(0x0150, |c| {
-            c.label("start");
-            c.di();
-            c.ld_sp_nn(0xFFFE);
-            c.ld_a_n(0x00);
-            c.ldh_out(0x40); // LCD off while loading VRAM safely
-
-            // Copy tiles from 0x0800 -> VRAM 0x8000 (tiles.len() bytes)
-            c.ld_hl_nn(0x8000);
-            c.ld_de_nn(0x0800);
-            c.ld_bc_nn(tiles.len() as u16);
-            c.call_lbl("memcpy");
-
-            // Fill BG map (0x9800..0x9BFF = 1024 bytes) with sparse stars (tile 1)
-            c.ld_hl_nn(0x9800);
-            c.ld_bc_nn(1024);
-            c.label("bg_fill_loop");
-            c.b(0x79); // LD A, C
-            c.b(0xA8); // XOR B
-            c.bytes(&[0xE6, 0x03]); // AND 3
-            c.jr_cc_lbl(0x28, "put_star"); // JR Z
-            c.bytes(&[0xAF]); // XOR A -> tile 0
-            c.jr_lbl("put_bg");
-            c.label("put_star");
-            c.ld_a_n(1);
-            c.label("put_bg");
-            c.bytes(&[0x22]); // LD (HL+), A
-            c.bytes(&[0x0B]); // DEC BC
-            c.bytes(&[0x78, 0xB1]); // LD A, B; OR C
-            c.jr_cc_lbl(0x20, "bg_fill_loop"); // JR NZ
-
-            // Place top border in BG row 0 (0x9800..0x9820 = tile 2)
-            c.ld_hl_nn(0x9800);
-            c.ld_b_n(32);
-            c.ld_a_n(2);
-            c.label("top_border");
-            c.b(0x22); // LD (HL+), A
-            c.b(0x05); // DEC B
-            c.jr_cc_lbl(0x20, "top_border");
-
-            // Copy Window HUD map from 0x0A00 -> 0x9C00 (128 bytes)
-            c.ld_hl_nn(0x9C00);
-            c.ld_de_nn(0x0A00);
-            c.ld_bc_nn(128);
-            c.call_lbl("memcpy");
-
-            // Copy initial 4 sprites from 0x0A90 -> shadow OAM WRAM 0xC100 (16 bytes)
-            c.ld_hl_nn(0xC100);
-            c.ld_de_nn(0x0A90);
-            c.ld_bc_nn(16);
-            c.call_lbl("memcpy");
-
-            // Clear rest of shadow OAM 0xC110..0xC1A0 (144 bytes)
-            c.ld_hl_nn(0xC110);
-            c.ld_b_n(144);
-            c.bytes(&[0xAF]); // XOR A
-            c.label("clr_oam");
-            c.b(0x22);
-            c.b(0x05);
-            c.jr_cc_lbl(0x20, "clr_oam");
-
-            // Copy initial velocities from 0x0AA0 -> WRAM 0xC002 (8 bytes)
-            c.ld_hl_nn(0xC002);
-            c.ld_de_nn(0x0AA0);
-            c.ld_bc_nn(8);
-            c.call_lbl("memcpy");
-
-            // Trigger initial OAM DMA (0xC1 -> 0xFF46)
-            c.ld_a_n(0xC1);
-            c.ldh_out(0x46);
-
-            // Init frame counter WRAM 0xC000 = 0
-            c.bytes(&[0xAF]);
-            c.ld_a16_a(0xC000);
-
-            // Write "UPLC BOY" to serial port once at startup
-            c.ld_hl_nn(0x0AB0);
-            c.label("ser_loop");
-            c.b(0x2A); // LD A, (HL+)
-            c.bytes(&[0xB7]); // OR A
-            c.jr_cc_lbl(0x28, "ser_done"); // JR Z
-            c.ldh_out(0x01);
-            c.ld_a_n(0x81);
-            c.ldh_out(0x02);
-            c.jr_lbl("ser_loop");
-            c.label("ser_done");
-
-            // Configure PPU palettes & Window position & LCDC
-            c.ld_a_n(0xE4); // 11 10 01 00
-            c.ldh_out(0x47); // BGP
-            c.ld_a_n(0xE4);
-            c.ldh_out(0x48); // OBP0
-            c.ld_a_n(0xD2); // inverted alt sprite palette
-            c.ldh_out(0x49); // OBP1
-            c.ld_a_n(112);
-            c.ldh_out(0x4A); // WY = 112
-            c.ld_a_n(7);
-            c.ldh_out(0x4B); // WX = 7 (left edge)
-            c.bytes(&[0xAF]);
-            c.ldh_out(0x42); // SCY = 0
-            c.ldh_out(0x43); // SCX = 0
-            c.ld_a_n(0xF3); // LCD on | Win map 0x9C00 | Win on | Tiles 0x8000 | OBJ on | BG on
-            c.ldh_out(0x40);
-
-            c.ld_a_n(0x01); // Enable VBlank IRQ in IE
-            c.ldh_out(0xFF);
-            c.ei();
-
-            c.label("main_loop");
-            c.halt();
-            c.nop();
-            c.jr_lbl("main_loop");
-
-            // memcpy(HL=dst, DE=src, BC=len)
-            c.label("memcpy");
-            c.b(0x1A); // LD A, (DE)
-            c.b(0x22); // LD (HL+), A
-            c.b(0x13); // INC DE
-            c.b(0x0B); // DEC BC
-            c.bytes(&[0x78, 0xB1]); // LD A, B; OR C
-            c.jr_cc_lbl(0x20, "memcpy");
-            c.ret();
-
-            // VBlank tick: scroll SCX every 2 frames, bounce 4 OAM sprites, run OAM DMA
-            c.label("vblank_tick");
-            c.ld_a_a16(0xC000);
-            c.b(0x3C); // INC A
-            c.ld_a16_a(0xC000);
-            // Scroll SCX smoothly (+1 px/frame)
-            c.ldh_in(0x43);
-            c.b(0x3C);
-            c.ldh_out(0x43);
-
-            // Update 4 sprites: HL = shadow OAM (0xC100), DE = velocities (0xC002), B = 4
-            c.ld_hl_nn(0xC100);
-            c.ld_de_nn(0xC002);
-            c.ld_b_n(4);
-            c.label("spr_loop");
-            // Y += vy; bounce cleanly within [25..111] (DMG Y+16 coords)
-            c.b(0x1A); // LD A, (DE) -> vy
-            c.bytes(&[0x86]); // ADD A, (HL) -> y + vy
-            c.b(0x77); // LD (HL), A
-            c.bytes(&[0xFE, 25]); // CP 25
-            c.jr_cc_lbl(0x38, "clamp_top_y"); // JR C
-            c.bytes(&[0xFE, 112]); // CP 112
-            c.jr_cc_lbl(0x30, "clamp_bot_y"); // JR NC
-            c.jr_lbl("y_done");
-            c.label("clamp_top_y");
-            c.ld_a_n(25);
-            c.b(0x77);
-            c.jr_lbl("flip_y");
-            c.label("clamp_bot_y");
-            c.ld_a_n(111);
-            c.b(0x77);
-            c.label("flip_y");
-            c.b(0x1A);
-            c.bytes(&[0x2F, 0x3C]); // CPL; INC A -> -vy
-            c.b(0x12); // LD (DE), A
-            c.label("y_done");
-
-            c.b(0x23); // INC HL -> X
-            c.b(0x13); // INC DE -> vx
-            c.b(0x1A); // LD A, (DE) -> vx
-            c.bytes(&[0x86]); // ADD A, (HL)
-            c.b(0x77); // LD (HL), A
-            c.bytes(&[0xFE, 12]); // CP 12
-            c.jr_cc_lbl(0x38, "clamp_left_x");
-            c.bytes(&[0xFE, 152]); // CP 152
-            c.jr_cc_lbl(0x30, "clamp_right_x");
-            c.jr_lbl("x_done");
-            c.label("clamp_left_x");
-            c.ld_a_n(12);
-            c.b(0x77);
-            c.jr_lbl("flip_x");
-            c.label("clamp_right_x");
-            c.ld_a_n(151);
-            c.b(0x77);
-            c.label("flip_x");
-            c.b(0x1A);
-            c.bytes(&[0x2F, 0x3C]);
-            c.b(0x12);
-            c.label("x_done");
-
-            c.bytes(&[0x23, 0x23, 0x23]); // skip tile, attr, next sprite
-            c.b(0x13); // next vy
-            c.b(0x05); // DEC B
-            c.jr_cc_lbl(0x20, "spr_loop");
-
-            // OAM DMA from 0xC100 -> 0xFE00
-            c.ld_a_n(0xC1);
-            c.ldh_out(0x46);
-            c.ret();
-        })
-        .place_bytes(0x0800, &tiles)
-        .place_bytes(0x0A00, &win_rows)
-        .place_bytes(0x0A90, &init_oam)
-        .place_bytes(0x0AA0, &init_vel)
-        .place_bytes(0x0AB0, b"UPLC BOY\0")
-        .finish_dmg_rom("UPLC BOY")
-}
-
-/// Real Sharp LR35902 CPU instruction & memory bus verification ROM.
-/// Writes `"PASS"` to serial (`0xFF01`/`0xFF02`) if all checks succeed, else `"FAIL"`.
-pub fn build_selftest_rom() -> Vec<u8> {
-    GbAsm::new(0x1000)
-        .at(0x0100, |c| {
-            c.nop();
-            c.jp_lbl("test_main");
-        })
-        .at(0x0018, |c| {
-            // RST 0x18 test target: A += 7; RET
-            c.bytes(&[0xC6, 0x07]);
-            c.ret();
-        })
-        .at(0x0150, |c| {
-            c.label("test_main");
-            c.di();
-            c.ld_sp_nn(0xFFFE);
-
-            // 1. 8-bit & 16-bit loads + HL+/HL- + Echo RAM + WRAM
-            c.ld_hl_nn(0xC050);
-            c.ld_a_n(0x5A);
-            c.b(0x22); // LD (HL+), A -> 0xC050 = 0x5A, HL = 0xC051
-            c.ld_a_n(0xA5);
-            c.b(0x32); // LD (HL-), A -> 0xC051 = 0xA5, HL = 0xC050
-            c.ld_a_a16(0xE050); // Read back through Echo RAM
-            c.bytes(&[0xFE, 0x5A]); // CP 0x5A
-            c.jp_cc_lbl(0xC2, "fail");
-            c.b(0x23); // INC HL -> 0xC051
-            c.b(0x7E); // LD A, (HL)
-            c.bytes(&[0xFE, 0xA5]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // 2. ADD / ADC / SUB / SBC + flags check via PUSH AF; POP BC (C holds F)
-            c.ld_a_n(0x0F);
-            c.bytes(&[0xC6, 0x01]); // ADD A, 1 -> 0x10, H=1 (0x20)
-            c.b(0xF5); // PUSH AF
-            c.b(0xC1); // POP BC
-            c.bytes(&[0xFE, 0x10]);
-            c.jp_cc_lbl(0xC2, "fail");
-            c.b(0x79); // LD A, C (flags)
-            c.bytes(&[0xFE, 0x20]); // only H set
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_a_n(0xFF);
-            c.bytes(&[0xC6, 0x02]); // ADD A, 2 -> 0x01, H=1, C=1 (0x30)
-            c.b(0xF5);
-            c.b(0xC1);
-            c.ld_a_n(0x10);
-            c.bytes(&[0xCE, 0x01]); // ADC A, 1 -> 0x12 (uses C=1!)
-            c.bytes(&[0xFE, 0x12]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_a_n(0x10);
-            c.bytes(&[0xD6, 0x10]); // SUB 0x10 -> 0x00, Z=1, N=1 (0xC0)
-            c.b(0xF5);
-            c.b(0xC1);
-            c.b(0x79);
-            c.bytes(&[0xFE, 0xC0]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_a_n(0x05);
-            c.bytes(&[0xD6, 0x10]); // SUB 0x10 -> C=1
-            c.ld_a_n(0x20);
-            c.bytes(&[0xDE, 0x01]); // SBC 1 -> 0x1E
-            c.bytes(&[0xFE, 0x1E]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // 3. DAA (addition & subtraction)
-            c.ld_a_n(0x19);
-            c.ld_b_n(0x28);
-            c.b(0x80); // ADD A, B -> 0x41 (H=1)
-            c.b(0x27); // DAA -> 0x47
-            c.bytes(&[0xFE, 0x47]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_a_n(0x42);
-            c.ld_b_n(0x19);
-            c.b(0x90); // SUB B -> 0x29 (H=1, N=1)
-            c.b(0x27); // DAA -> 0x23 (42 - 19 = 23 BCD!)
-            c.bytes(&[0xFE, 0x23]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // 4. INC preserves C flag, updates H/Z
-            c.b(0x37); // SCF (C=1)
-            c.ld_b_n(0x0F);
-            c.b(0x04); // INC B -> 0x10 (H=1, C=1 preserved)
-            c.b(0xF5);
-            c.b(0xC1); // C reg = F
-            c.b(0x79);
-            c.bytes(&[0xFE, 0x30]); // H=0x20 | C=0x10
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // 5. CB ops: SWAP, RLC, BIT, SET, RES
-            c.ld_b_n(0xA3);
-            c.bytes(&[0xCB, 0x30]); // SWAP B -> 0x3A
-            c.bytes(&[0xCB, 0xD0]); // SET 2, B -> 0x3E
-            c.bytes(&[0xCB, 0x98]); // RES 3, B -> 0x36
-            c.b(0x78); // LD A, B
-            c.bytes(&[0xFE, 0x36]);
-            c.jp_cc_lbl(0xC2, "fail");
-            c.bytes(&[0xCB, 0x50]); // BIT 2, B (0x36 bit 2 is 1 -> Z=0)
-            c.jp_cc_lbl(0xCA, "fail"); // JP Z fail
-
-            // 6. CALL / RST / ADD SP / LD HL, SP+r8
-            c.ld_a_n(10);
-            c.b(0xDF); // RST 0x18 -> A = 17
-            c.bytes(&[0xFE, 17]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_sp_nn(0xDFF0);
-            c.bytes(&[0xF8, 0x15]); // LD HL, SP+0x15 -> HL = 0xE005, C=1 (0xF0+0x15>=0x100)
-            c.jp_cc_lbl(0xD2, "fail"); // JP NC fail
-            c.b(0x7C); // LD A, H
-            c.bytes(&[0xFE, 0xE0]);
-            c.jp_cc_lbl(0xC2, "fail");
-            c.b(0x7D); // LD A, L
-            c.bytes(&[0xFE, 0x05]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            c.ld_sp_nn(0xDFF0);
-            c.bytes(&[0xE8, 0xFD]); // ADD SP, -3 -> SP = 0xDFED, H=1, C=1
-            c.ld_hl_nn(0x0000);
-            c.b(0x39); // ADD HL, SP -> HL = 0xDFED
-            c.b(0x7D); // LD A, L
-            c.bytes(&[0xFE, 0xED]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // 7. OAM DMA test (WRAM 0xC200..0xC203 -> 0xFE00..0xFE03)
-            c.ld_sp_nn(0xFFFE);
-            c.ld_hl_nn(0xC200);
-            c.ld_a_n(0x42);
-            c.b(0x22);
-            c.ld_a_n(0x77);
-            c.b(0x22);
-            c.ld_a_n(0xC2);
-            c.ldh_out(0x46); // OAM DMA from 0xC200
-            c.ld_a_a16(0xFE01);
-            c.bytes(&[0xFE, 0x77]);
-            c.jp_cc_lbl(0xC2, "fail");
-
-            // All checks passed -> print "PASS"
-            c.ld_hl_lbl("msg_pass");
-            c.label("out_loop");
-            c.b(0x2A);
-            c.bytes(&[0xB7]);
-            c.jr_cc_lbl(0x28, "done");
-            c.ldh_out(0x01);
-            c.ld_a_n(0x81);
-            c.ldh_out(0x02);
-            c.jr_lbl("out_loop");
-
-            c.label("fail");
-            c.ld_hl_lbl("msg_fail");
-            c.label("fail_loop");
-            c.b(0x2A);
-            c.bytes(&[0xB7]);
-            c.jr_cc_lbl(0x28, "done");
-            c.ldh_out(0x01);
-            c.ld_a_n(0x81);
-            c.ldh_out(0x02);
-            c.jr_lbl("fail_loop");
-
-            c.label("done");
-            c.halt();
-            c.jr_lbl("done");
-
-            c.label("msg_pass");
-            c.bytes(b"PASS\0");
-            c.label("msg_fail");
-            c.bytes(b"FAIL\0");
-        })
-        .finish_dmg_rom("SELFTEST")
 }
 
 // =========================================================================
@@ -3402,7 +3467,7 @@ pub fn fb_shade(fb: &[u8], x: usize, y: usize) -> u8 {
     (fb[idx] >> shift) & 0x03
 }
 
-const DMG_PALETTE_RGB: [[u8; 3]; 4] = [
+pub const DMG_PALETTE_RGB: [[u8; 3]; 4] = [
     [0x9B, 0xBC, 0x0F], // 0: Lightest DMG green
     [0x8B, 0xAC, 0x0F], // 1: Light olive
     [0x30, 0x62, 0x30], // 2: Dark green

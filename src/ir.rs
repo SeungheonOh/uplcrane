@@ -862,7 +862,7 @@ impl Lowerer {
                 if args.len() >= 2
                     && let Some((comb, under_self, arity)) =
                         self.try_detect_comb_parts(head, args[0])
-                    && args.len() >= 1 + arity
+                    && args.len() > arity
                 {
                     let mut init_args = Vec::with_capacity(arity);
                     for a in &args[1..1 + arity] {

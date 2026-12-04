@@ -1,8 +1,12 @@
 [package]
-name = "uplcane"
+name = "uplcrane"
 version = "0.1.0"
 edition = "2024"
 description = "Experimental high-performance Untyped Plutus Core (UPLC) runtime powered by Cranelift JIT"
+
+[workspace]
+members = [".", "gameboy"]
+resolver = "3"
 
 [dependencies]
 cranelift-codegen = "=0.123.19"

@@ -28,11 +28,11 @@ use crate::ir::{
 };
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
-    CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_MEM_BUDGET, DELAY_HEADER_SIZE, HEAP_CONSTR,
-    HEAP_LIST, ListObj, RuntimeCtx, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE,
-    VAL_TRUE, VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
-    rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error, rt_force_slow, rt_make_builtin,
-    rt_out_of_budget, rt_type_error,
+    CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_MEM_BUDGET, ClosureObj, DELAY_HEADER_SIZE,
+    HEAP_CONSTR, HEAP_LIST, ListObj, RuntimeCtx, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK,
+    VAL_ERR, VAL_FALSE, VAL_TRUE, VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1,
+    rt_builtin_2, rt_builtin_3, rt_builtin_4, rt_builtin_6, rt_case_coerce, rt_const, rt_error,
+    rt_force_slow, rt_make_builtin, rt_out_of_budget, rt_type_error,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +242,11 @@ where
 }
 
 impl JitMemory {
-    fn link(objs: Vec<CompiledObj>, entry_idx: usize) -> Result<(Self, usize), JitCompileError> {
+    fn link(
+        objs: Vec<CompiledObj>,
+        entry_idx: usize,
+        apply_idx: usize,
+    ) -> Result<(Self, usize, usize), JitCompileError> {
         let mut func_offsets = Vec::with_capacity(objs.len());
         let mut total_size = 0usize;
         for obj in &objs {
@@ -321,7 +325,8 @@ impl JitMemory {
         }
 
         let entry_addr = base_addr + func_offsets[entry_idx];
-        Ok((mem, entry_addr))
+        let apply_tramp_addr = base_addr + func_offsets[apply_idx];
+        Ok((mem, entry_addr, apply_tramp_addr))
     }
 }
 
@@ -417,7 +422,6 @@ pub(crate) struct LazyCodePool {
     slabs: Vec<LazySlab>,
     page_size: usize,
     slab_pool: Option<Arc<SlabPool>>,
-    #[allow(dead_code)]
     rwx_allowed: bool,
 }
 
@@ -440,17 +444,6 @@ impl LazyCodePool {
             page_size: slab_pool.page_size,
             rwx_allowed: slab_pool.rwx_allowed.load(Ordering::Relaxed),
             slab_pool: Some(slab_pool),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn new() -> Self {
-        let page_size = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(4096);
-        Self {
-            slabs: Vec::new(),
-            page_size,
-            slab_pool: None,
-            rwx_allowed: true,
         }
     }
 
@@ -698,6 +691,7 @@ impl LazyCodePool {
 pub struct CompiledProgram {
     _memory: JitMemory,
     entry_addr: usize,
+    apply_tramp_addr: usize,
     constants: Vec<Constant>,
     track_budget: bool,
     readback_table: Vec<Option<(bool, ReadbackInfo)>>,
@@ -737,6 +731,26 @@ impl CompiledProgram {
             budget_spent,
             logs: std::mem::take(&mut ctx.logs),
         }
+    }
+
+    pub fn execute_val_in_ctx(&self, ctx: &mut RuntimeCtx, budget: ExBudget) -> Val {
+        ctx.reset(budget, self.track_budget);
+        let entry_fn: extern "C" fn(*mut RuntimeCtx, *const Val) -> Val =
+            unsafe { std::mem::transmute(self.entry_addr) };
+        entry_fn(ctx as *mut RuntimeCtx, ptr::null())
+    }
+
+    #[inline]
+    pub fn call_closure_in_ctx(&self, ctx: &mut RuntimeCtx, func: Val, arg: Val) -> Val {
+        if (func & TAG_MASK) == TAG_CLOSURE {
+            let base = (func - TAG_CLOSURE) as *const u8;
+            let obj = unsafe { &*(base as *const ClosureObj) };
+            let env_ptr = unsafe { base.add(CLOSURE_HEADER_SIZE) as *const Val };
+            let tramp: extern "C" fn(*mut RuntimeCtx, usize, *const Val, Val) -> Val =
+                unsafe { std::mem::transmute(self.apply_tramp_addr) };
+            return tramp(ctx as *mut RuntimeCtx, obj.code_ptr, env_ptr, arg);
+        }
+        unsafe { rt_apply_slow(ctx as *mut RuntimeCtx, func, arg) }
     }
 
     pub fn execute_term(&self, budget: ExBudget) -> Result<Term, EvalError> {
@@ -1307,13 +1321,17 @@ fn compile_with_isa(
         clif_dump.as_mut(),
     )?;
     objs.push(trampoline);
+    let apply_tramp_idx = objs.len();
+    let apply_tramp = compile_apply_trampoline(isa, &mut clif_ctx, &mut fb_ctx, &mut ctrl_plane)?;
+    objs.push(apply_tramp);
     let codegen = t_cg.elapsed();
 
     let code_bytes: usize = objs.iter().map(|o| o.code.len()).sum();
     let func_count = objs.len();
 
     let t_link = Instant::now();
-    let (memory, entry_addr) = JitMemory::link(objs, trampoline_idx)?;
+    let (memory, entry_addr, apply_tramp_addr) =
+        JitMemory::link(objs, trampoline_idx, apply_tramp_idx)?;
     let link = t_link.elapsed();
 
     let readback_table = ir
@@ -1329,6 +1347,7 @@ fn compile_with_isa(
     Ok(CompiledProgram {
         _memory: memory,
         entry_addr,
+        apply_tramp_addr,
         constants: ir.constants.clone(),
         track_budget: config.track_budget,
         readback_table,
@@ -1541,6 +1560,44 @@ fn compile_trampoline(
         code,
         relocs,
         user_funcs,
+    })
+}
+
+fn compile_apply_trampoline(
+    isa: &dyn TargetIsa,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    ctrl_plane: &mut ControlPlane,
+) -> Result<CompiledObj, JitCompileError> {
+    ctx.clear();
+    ctx.func.signature = make_c_sig(isa, 4, true); // (ctx, code_ptr, env_ptr, arg) -> Val
+    let callee_sig = ctx.func.import_signature(make_tail_sig(true));
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let ctx_p = b.block_params(block)[0];
+        let code_p = b.block_params(block)[1];
+        let env_p = b.block_params(block)[2];
+        let arg_p = b.block_params(block)[3];
+        let call = b
+            .ins()
+            .call_indirect(callee_sig, code_p, &[ctx_p, env_p, arg_p]);
+        let res = b.inst_results(call)[0];
+        b.ins().return_(&[res]);
+        b.finalize();
+    }
+
+    let compiled = ctx.compile(isa, ctrl_plane).map_err(|e| {
+        JitCompileError::new(format!("apply trampoline compile failed: {}", e.inner))
+    })?;
+    Ok(CompiledObj {
+        code: compiled.code_buffer().to_vec(),
+        relocs: compiled.buffer.relocs().to_vec(),
+        user_funcs: Vec::new(),
     })
 }
 

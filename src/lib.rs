@@ -3,7 +3,6 @@ pub mod baseline_jit;
 pub mod builtins;
 pub mod flat;
 pub mod flat_ast;
-pub mod gameboy;
 pub mod ir;
 pub mod jit;
 pub mod parser;

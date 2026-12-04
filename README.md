@@ -1,6 +1,6 @@
-# uplcane
+# uplcrane
 
-Pure-JIT 2-tier runtime for **Untyped Plutus Core (UPLC 1.0.0 & 1.1.0)** in Rust—no bytecode or CEK interpreter—passing **999/999** official `intersectMBO/plutus` conformance tests (with exact `ExBudget` tracking).
+Pure-JIT 2-tier runtime for **Untyped Plutus Core (UPLC 1.0.0 & 1.1.0)** in Rust—no bytecode or CEK interpreter—supporting official Plutus conformance (with exact `ExBudget` tracking).
 
 - **Tier-1 Baseline JIT**: Decodes FLAT directly into a contiguous arena `FlatAst` and emits native machine code (`aarch64` / `x86_64`) in a single linear pass, compiling closures and delays lazily on first execution.
 - **Tier-2 Cranelift JIT**: Lowers `Z1`/`Z2` tail recursion into native Cranelift register loops with **0 bytes/iteration** of heap churn, inlines 63-bit fixnum ops and `ifThenElse` / `chooseList`, and compiles non-tail calls via `CallConv::Tail`.
@@ -25,7 +25,7 @@ Decoding into `FlatAst` cuts FLAT decode time by **6.29x** (`37.54 us` vs `235.9
 
 On loop-heavy and compute-bound UPLC, Tier-2's register loops and unboxed fixnums run cleanly without gigabytes of dead CEK frames. Measured on Apple M4 Max (`--release`, `--unbudgeted`):
 
-| Example | Workload | `uplcane` Tier-1 / Tier-2 (measured) | Fast Arena CEK (est.) | Standard `Rc` / Haskell CEK (est.) | Est. Speedup |
+| Example | Workload | `uplcrane` Tier-1 / Tier-2 (measured) | Fast Arena CEK (est.) | Standard `Rc` / Haskell CEK (est.) | Est. Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | `examples/fib_mod_50m.uplc` | `fib(50,000,000) mod 1,000,000,007` (50M loop iters) | `0.957 s` / **`0.162 s`** | ~10–11 s *(likely OOMs: ~60+ GB arena)* | ~40–90+ s | **~60x–500x+** |
 | `examples/gauss_circle_4000.uplc` | Lattice points $x^2 + y^2 \le 4000^2$ (16M inner iters) | `0.326 s` / **`0.036 s`** | ~3.4–3.9 s *(~20+ GB arena)* | ~15–35+ s | **~95x–900x+** |
@@ -33,31 +33,30 @@ On loop-heavy and compute-bound UPLC, Tier-2's register loops and unboxed fixnum
 
 > Bump-arena CEKs without GC (like `plutuz` / Aiken arena mode) allocate ~800–1,300 B per loop iteration and free only at the end of evaluation, causing tens of gigabytes of dead frames on multi-million-iteration loops. GC'd CEKs avoid OOMing, but pay hundreds of nanoseconds to microseconds per transition.
 
+## Workspace Crates
+
+- **`uplcrane`** (`./`): Core 2-tier pure-JIT UPLC runtime, FLAT decoder, CCIR lowering, and CLI.
+- **`uplcrane-gb`** (`./gameboy`): Full Sharp LR35902 Game Boy (DMG) emulator implemented in pure UPLC 1.1.0 with an interactive SDL2 frontend ([`gameboy/README.md`](gameboy/README.md)).
+
 ## Usage
 
 Run with any engine (`baseline`, `tiered`, `eager`, `lazy`, `fast`, or `all`; pass `--unbudgeted` to exceed Cardano's 10B CPU / 14M Mem mainnet cap):
 
 ```bash
-cargo run --offline --release -- eval examples/fib_mod_50m.uplc --engine all --unbudgeted
-cargo run --offline --release -- eval examples/gauss_circle_4000.uplc --engine all --unbudgeted
-cargo run --offline --release -- eval examples/fib36.uplc --engine all --unbudgeted
-cargo run --offline --release -- eval examples/gauss_circle_4000.uplc --engine tiered --unbudgeted
+cargo run --offline --release -p uplcrane -- eval examples/fib_mod_50m.uplc --engine all --unbudgeted
+cargo run --offline --release -p uplcrane -- eval examples/gauss_circle_4000.uplc --engine all --unbudgeted
+cargo run --offline --release -p uplcrane -- eval examples/fib36.uplc --engine all --unbudgeted
+cargo run --offline --release -p uplcrane -- eval examples/gauss_circle_4000.uplc --engine tiered --unbudgeted
 ```
 
-Tests, conformance, and benchmarks:
+Game Boy emulator (`uplcrane-gb`):
 
 ```bash
-# Run differential tests + 999/999 official Plutus UPLC conformance
-cargo test --offline --release
+cargo run --offline --release -p uplcrane-gb -- play /path/to/rom.gb
+```
 
-# Standalone conformance runner
-cargo run --offline --release -- conformance
+Inspect AST / CCIR / Cranelift CLIF IR:
 
-# 89-script plutus_use_cases cold/warm benchmark suite
-cargo run --offline --release -- suite /path/to/plutus_use_cases
-
-# Microbenchmarks, compile/loop analysis, and IR inspection
-cargo run --offline --release -- bench
-cargo run --offline --release -- analyze
-cargo run --offline --release -- inspect examples/gauss_circle_4000.uplc
+```bash
+cargo run --offline --release -p uplcrane -- inspect examples/gauss_circle_4000.uplc
 ```

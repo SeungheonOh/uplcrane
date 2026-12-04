@@ -1970,6 +1970,11 @@ impl RuntimeCtx {
                 ffi::ffi_store32(ptr, idx, val)?;
                 Ok(VAL_UNIT)
             }
+            Builtin::FfiLoadI8 => {
+                let ptr = self.as_i64_fast(args[0], "ffiLoadI8")?;
+                let idx = self.as_i64_fast(args[1], "ffiLoadI8")?;
+                Ok(encode_fixnum(ffi::ffi_load_i8(ptr, idx)? as i64))
+            }
         }
     }
 }

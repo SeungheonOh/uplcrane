@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use uplcrane::{
     Constant, EvalError, ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, OutputValue, Program,
-    compile_jit, decode_flat_ast, decode_program, lower_program, parse_program,
+    Term, compile_jit, decode_flat_ast, decode_program, lower_program, parse_program,
 };
 
 fn fmt_dur(d: Duration) -> String {
@@ -82,6 +82,16 @@ fn load_flat_ast(path: &str) -> FlatAst {
     }
 }
 
+fn apply_string_args(mut prog: Program, apply_strings: &[String]) -> Program {
+    for s in apply_strings {
+        prog.term = Term::Apply(
+            Box::new(prog.term),
+            Box::new(Term::Constant(Constant::String(s.clone()))),
+        );
+    }
+    prog
+}
+
 fn format_result(res: &Result<OutputValue, EvalError>, out_path: Option<&str>) -> String {
     if let Some(path) = out_path {
         match res {
@@ -107,7 +117,7 @@ fn format_result(res: &Result<OutputValue, EvalError>, out_path: Option<&str>) -
 
 fn run_eval(args: &[String]) {
     if args.is_empty() {
-        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [-v|--verbose]");
+        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [-v|--verbose]");
         process::exit(1);
     }
     let path = &args[0];
@@ -116,6 +126,7 @@ fn run_eval(args: &[String]) {
     let mut unbudgeted = false;
     let mut verbose = false;
     let mut out_path: Option<&str> = None;
+    let mut apply_strings: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -141,6 +152,14 @@ fn run_eval(args: &[String]) {
                     eprintln!("--out requires a file path");
                     process::exit(1);
                 }));
+            }
+            "--apply-string" => {
+                i += 1;
+                let s = args.get(i).unwrap_or_else(|| {
+                    eprintln!("--apply-string requires a string argument");
+                    process::exit(1);
+                });
+                apply_strings.push(s.clone());
             }
             "-v" | "--verbose" => verbose = true,
             other => {
@@ -169,7 +188,11 @@ fn run_eval(args: &[String]) {
 
     if engine_mode == "baseline" || engine_mode == "all" {
         let t_dec = Instant::now();
-        let fast_ast = load_flat_ast(path);
+        let fast_ast = if apply_strings.is_empty() {
+            load_flat_ast(path)
+        } else {
+            FlatAst::from_program(&apply_string_args(load_program(path), &apply_strings))
+        };
         let dec_dur = t_dec.elapsed();
         let t_init = Instant::now();
         let compiled = jit
@@ -211,7 +234,11 @@ fn run_eval(args: &[String]) {
 
     if engine_mode == "tiered" {
         let t_dec = Instant::now();
-        let fast_ast = load_flat_ast(path);
+        let fast_ast = if apply_strings.is_empty() {
+            load_flat_ast(path)
+        } else {
+            FlatAst::from_program(&apply_string_args(load_program(path), &apply_strings))
+        };
         let dec_dur = t_dec.elapsed();
         let t_comp = Instant::now();
         let compiled = jit
@@ -254,7 +281,7 @@ fn run_eval(args: &[String]) {
         return;
     }
 
-    let prog = load_program(path);
+    let prog = apply_string_args(load_program(path), &apply_strings);
     let t_low = Instant::now();
     let ir = lower_program(&prog).unwrap();
     let lower_dur = t_low.elapsed();
@@ -392,7 +419,7 @@ fn main() {
     if args.len() < 2 {
         eprintln!("uplcrane — Experimental 2-Tier JIT Runtime for Untyped Plutus Core");
         eprintln!("Usage:");
-        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [-v|--verbose]");
+        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [-v|--verbose]");
         eprintln!("  uplcrane inspect <file>");
         process::exit(1);
     }

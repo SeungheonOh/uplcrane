@@ -548,7 +548,7 @@ pub fn ffi_sym(handle: i64, sym: &str) -> Result<i64, EvalError> {
 }
 
 pub fn ffi_alloc(size: i64) -> Result<i64, EvalError> {
-    if size <= 0 || size > 64 * 1024 * 1024 {
+    if size <= 0 || size > 512 * 1024 * 1024 {
         return Err(EvalError::BuiltinError(format!(
             "ffiAlloc: invalid allocation size {size}"
         )));
@@ -611,6 +611,16 @@ pub fn ffi_store32(ptr: i64, idx: i64, val: i64) -> Result<(), EvalError> {
         *((ptr as usize as *mut i32).add(idx as usize)) = val as i32;
     }
     Ok(())
+}
+
+pub fn ffi_load_i8(ptr: i64, idx: i64) -> Result<i8, EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiLoadI8: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiLoadI8: negative index".into()));
+    }
+    Ok(unsafe { *((ptr as usize as *const i8).add(idx as usize)) })
 }
 
 pub fn ffi_call(fn_ptr: i64, sig: &str, args: &[PlutusData]) -> Result<PlutusData, EvalError> {

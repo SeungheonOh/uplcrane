@@ -1,2 +1,5 @@
 /target
 .DS_Store
+/gpt2_q8.bin
+/prompt.bin
+/models

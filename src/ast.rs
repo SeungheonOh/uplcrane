@@ -671,6 +671,7 @@ pub enum Builtin {
     FfiWrite = 107,
     FfiLoad32 = 108,
     FfiStore32 = 109,
+    FfiLoadI8 = 110,
 }
 
 impl Builtin {
@@ -788,7 +789,8 @@ impl Builtin {
             | Builtin::FfiSym
             | Builtin::FfiRead
             | Builtin::FfiWrite
-            | Builtin::FfiLoad32 => 2,
+            | Builtin::FfiLoad32
+            | Builtin::FfiLoadI8 => 2,
 
             Builtin::SliceByteString
             | Builtin::VerifyEd25519Signature
@@ -924,6 +926,7 @@ impl Builtin {
             Builtin::FfiWrite => "ffiWrite",
             Builtin::FfiLoad32 => "ffiLoad32",
             Builtin::FfiStore32 => "ffiStore32",
+            Builtin::FfiLoadI8 => "ffiLoadI8",
         }
     }
 
@@ -1039,6 +1042,7 @@ impl Builtin {
             "ffiWrite" => Builtin::FfiWrite,
             "ffiLoad32" => Builtin::FfiLoad32,
             "ffiStore32" => Builtin::FfiStore32,
+            "ffiLoadI8" => Builtin::FfiLoadI8,
             _ => return None,
         })
     }
@@ -1048,8 +1052,8 @@ impl Builtin {
     }
 
     pub const fn from_flat_tag(tag: u8) -> Option<Self> {
-        if tag <= 109 {
-            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=109.
+        if tag <= 110 {
+            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=110.
             Some(unsafe { std::mem::transmute::<u8, Builtin>(tag) })
         } else {
             None

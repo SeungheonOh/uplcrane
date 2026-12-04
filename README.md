@@ -30,6 +30,7 @@ On loop-heavy and compute-bound UPLC, Tier-2's register loops and unboxed fixnum
 | `examples/fib_mod_50m.uplc` | `fib(50,000,000) mod 1,000,000,007` (50M loop iters) | `0.957 s` / **`0.162 s`** | ~10–11 s *(likely OOMs: ~60+ GB arena)* | ~40–90+ s | **~60x–500x+** |
 | `examples/gauss_circle_4000.uplc` | Lattice points $x^2 + y^2 \le 4000^2$ (16M inner iters) | `0.326 s` / **`0.036 s`** | ~3.4–3.9 s *(~20+ GB arena)* | ~15–35+ s | **~95x–900x+** |
 | `examples/fib36.uplc` | Naive double-recursive `fib(36)` (~48.3M calls) | `0.434 s` / **`0.100 s`** | ~5.6 s *(likely OOMs: ~35 GB arena)* | ~24–60+ s | **~55x–500x+** |
+| `examples/raytracer.uplc` | Pure UPLC 1.0.0 `240×180` Whitted 3D raytracer (depth 3, 5 spheres, shadows, `7.45T` Plutus CPU / `24.7B` Mem) | `0.104 s` / **`0.035 s`** | — | **`6.787 s`** *(official `plutus-core-1.71.0.0` CEK measured)* | **192.8x** |
 
 > Bump-arena CEKs without GC (like `plutuz` / Aiken arena mode) allocate ~800–1,300 B per loop iteration and free only at the end of evaluation, causing tens of gigabytes of dead frames on multi-million-iteration loops. GC'd CEKs avoid OOMing, but pay hundreds of nanoseconds to microseconds per transition.
 
@@ -47,12 +48,37 @@ cargo run --offline --release -p uplcrane -- eval examples/fib_mod_50m.uplc --en
 cargo run --offline --release -p uplcrane -- eval examples/gauss_circle_4000.uplc --engine all --unbudgeted
 cargo run --offline --release -p uplcrane -- eval examples/fib36.uplc --engine all --unbudgeted
 cargo run --offline --release -p uplcrane -- eval examples/gauss_circle_4000.uplc --engine tiered --unbudgeted
+cargo run --offline --release -p uplcrane -- eval examples/raytracer.uplc --engine fast --unbudgeted --out render.ppm
 ```
+
+`examples/raytracer.uplc` uses only standard UPLC 1.0.0 builtins (`addInteger`, `subtractInteger`, `multiplyInteger`, `quotientInteger`, `equalsInteger`, `lessThanInteger`, `lessThanEqualsInteger`, `ifThenElse`, `consByteString`, `appendByteString`) and returns a binary PPM P6 `ByteString`, so any UPLC CEK evaluator (Aiken `uplc`, `plutuz`, Haskell `plc`, etc.) can run it directly and save the rendered image.
 
 Game Boy emulator (`uplcrane-gb`):
 
 ```bash
 cargo run --offline --release -p uplcrane-gb -- play /path/to/rom.gb
+```
+
+## Dynamic C FFI (`examples/fluid.uplc`, `examples/paint.uplc`)
+
+`uplcrane` includes 9 custom FFI builtins (`libc::dlopen`/`dlsym` + system `libffi`, with zero-allocation Cranelift JIT memory fast-paths) for calling shared C libraries—including arbitrary C structs by value—directly from UPLC 1.1.0:
+
+- `ffiOpen : string -> integer` (`dlopen`, `""` opens process symbols / `libc` + `libm`)
+- `ffiSym : integer -> string -> integer` (`dlsym`)
+- `ffiCall : integer -> string -> (list data) -> data` (`ffi_call` with cached CIFs; signature DSL `"<args>-><ret>"`: `v` void, `b` u8, `i` i32, `u` u32, `l` i64, `p` ptr, `s` cstr, `f`/`d` float/double from int, `F`/`D` raw bits, `{...}` C struct passed/returned by value via `listData` or `bData`)
+- `ffiAlloc : integer -> integer`, `ffiFree : integer -> unit`, `ffiRead : integer -> integer -> bytestring`, `ffiWrite : integer -> bytestring -> unit`
+- `ffiLoad32 : integer -> integer -> integer`, `ffiStore32 : integer -> integer -> integer -> unit` (zero-allocation 32-bit indexed word load/store compiled inline to native loads/stores in Tier-2 JIT)
+
+Real-time **60 FPS 2D Eulerian Navier-Stokes Fluid Simulation** in pure UPLC (`128×96` fixed-point grid solved in UPLC `Z`-loops—vorticity confinement, semi-Lagrangian bilinear advection, Gauss-Seidel pressure projection, Kármán vortex cylinder tunnel, 4 GPU-upscaled shader palettes):
+
+```bash
+cargo run --offline --release -p uplcrane -- eval examples/fluid.uplc --engine fast
+```
+
+Interactive MS Paint in pure UPLC calling `libraylib` directly via C FFI (`960×640` canvas, 12-color palette, Brush/`B`, Eraser/`E`/Right-Click, Line/`L`, Rect/`R`, Circle/`O`, Brush Size `1`–`5` / wheel, Clear/`C`, Save PNG/`S` -> `uplc_paint.png`):
+
+```bash
+cargo run --offline --release -p uplcrane -- eval examples/paint.uplc --engine fast
 ```
 
 Inspect AST / CCIR / Cranelift CLIF IR:

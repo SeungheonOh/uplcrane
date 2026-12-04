@@ -662,6 +662,15 @@ pub enum Builtin {
     ValueData = 98,
     UnValueData = 99,
     ScaleValue = 100,
+    FfiOpen = 101,
+    FfiSym = 102,
+    FfiCall = 103,
+    FfiAlloc = 104,
+    FfiFree = 105,
+    FfiRead = 106,
+    FfiWrite = 107,
+    FfiLoad32 = 108,
+    FfiStore32 = 109,
 }
 
 impl Builtin {
@@ -724,7 +733,10 @@ impl Builtin {
             | Builtin::LengthOfArray
             | Builtin::ListToArray
             | Builtin::ValueData
-            | Builtin::UnValueData => 1,
+            | Builtin::UnValueData
+            | Builtin::FfiOpen
+            | Builtin::FfiAlloc
+            | Builtin::FfiFree => 1,
 
             Builtin::AddInteger
             | Builtin::SubtractInteger
@@ -772,7 +784,11 @@ impl Builtin {
             | Builtin::Bls12_381_G2_multiScalarMul
             | Builtin::UnionValue
             | Builtin::ValueContains
-            | Builtin::ScaleValue => 2,
+            | Builtin::ScaleValue
+            | Builtin::FfiSym
+            | Builtin::FfiRead
+            | Builtin::FfiWrite
+            | Builtin::FfiLoad32 => 2,
 
             Builtin::SliceByteString
             | Builtin::VerifyEd25519Signature
@@ -786,7 +802,9 @@ impl Builtin {
             | Builtin::XorByteString
             | Builtin::WriteBits
             | Builtin::ExpModInteger
-            | Builtin::LookupCoin => 3,
+            | Builtin::LookupCoin
+            | Builtin::FfiCall
+            | Builtin::FfiStore32 => 3,
 
             Builtin::InsertCoin => 4,
 
@@ -897,6 +915,15 @@ impl Builtin {
             Builtin::ValueData => "valueData",
             Builtin::UnValueData => "unValueData",
             Builtin::ScaleValue => "scaleValue",
+            Builtin::FfiOpen => "ffiOpen",
+            Builtin::FfiSym => "ffiSym",
+            Builtin::FfiCall => "ffiCall",
+            Builtin::FfiAlloc => "ffiAlloc",
+            Builtin::FfiFree => "ffiFree",
+            Builtin::FfiRead => "ffiRead",
+            Builtin::FfiWrite => "ffiWrite",
+            Builtin::FfiLoad32 => "ffiLoad32",
+            Builtin::FfiStore32 => "ffiStore32",
         }
     }
 
@@ -1003,6 +1030,15 @@ impl Builtin {
             "valueData" => Builtin::ValueData,
             "unValueData" => Builtin::UnValueData,
             "scaleValue" => Builtin::ScaleValue,
+            "ffiOpen" => Builtin::FfiOpen,
+            "ffiSym" => Builtin::FfiSym,
+            "ffiCall" => Builtin::FfiCall,
+            "ffiAlloc" => Builtin::FfiAlloc,
+            "ffiFree" => Builtin::FfiFree,
+            "ffiRead" => Builtin::FfiRead,
+            "ffiWrite" => Builtin::FfiWrite,
+            "ffiLoad32" => Builtin::FfiLoad32,
+            "ffiStore32" => Builtin::FfiStore32,
             _ => return None,
         })
     }
@@ -1012,8 +1048,8 @@ impl Builtin {
     }
 
     pub const fn from_flat_tag(tag: u8) -> Option<Self> {
-        if tag <= 100 {
-            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=100.
+        if tag <= 109 {
+            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=109.
             Some(unsafe { std::mem::transmute::<u8, Builtin>(tag) })
         } else {
             None

@@ -9,6 +9,7 @@ use crate::ast::{
     PlutusValue, Term, Type, cost,
 };
 use crate::builtins;
+use crate::ffi;
 
 pub type Val = u64;
 
@@ -974,6 +975,15 @@ impl RuntimeCtx {
         VAL_ERR
     }
 
+    fn as_i64_fast(&self, v: Val, ctx: &str) -> Result<i64, EvalError> {
+        if (v & 1) == 0 {
+            return Ok(decode_fixnum_unchecked(v));
+        }
+        self.as_bigint(v)?
+            .to_i64()
+            .ok_or_else(|| EvalError::BuiltinError(format!("{ctx}: integer out of i64 range")))
+    }
+
     fn as_bigint(&self, v: Val) -> Result<BigInt, EvalError> {
         if (v & 1) == 0 {
             return Ok(BigInt::from(decode_fixnum_unchecked(v)));
@@ -1889,6 +1899,76 @@ impl RuntimeCtx {
                 let v = self.as_value(args[1])?;
                 let next = builtins::scale_value(&c, v)?;
                 Ok(self.alloc_value(next))
+            }
+            Builtin::FfiOpen => {
+                let h = ffi::ffi_open(self.as_string(args[0])?)?;
+                Ok(self.alloc_bigint(BigInt::from(h)))
+            }
+            Builtin::FfiSym => {
+                let h = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiSym: handle out of i64 range".into())
+                })?;
+                let ptr = ffi::ffi_sym(h, self.as_string(args[1])?)?;
+                Ok(self.alloc_bigint(BigInt::from(ptr)))
+            }
+            Builtin::FfiCall => {
+                let fn_ptr = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiCall: fn_ptr out of i64 range".into())
+                })?;
+                let sig = self.as_string(args[1])?.to_owned();
+                let (elem_ty_id, mut cur) = self.as_list(args[2])?;
+                if !cur.is_null() && elem_ty_id != self.type_interner.intern(&Type::Data) {
+                    return Err(EvalError::TypeError("ffiCall expects (list data)".into()));
+                }
+                let mut ffi_args = Vec::new();
+                while !cur.is_null() {
+                    let node = unsafe { &*cur };
+                    ffi_args.push(self.as_data(node.head)?.clone());
+                    cur = node.next;
+                }
+                let res = ffi::ffi_call(fn_ptr, &sig, &ffi_args)?;
+                Ok(self.alloc_data(res))
+            }
+            Builtin::FfiAlloc => {
+                let sz = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiAlloc: size out of i64 range".into())
+                })?;
+                Ok(self.alloc_bigint(BigInt::from(ffi::ffi_alloc(sz)?)))
+            }
+            Builtin::FfiFree => {
+                let ptr = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiFree: ptr out of i64 range".into())
+                })?;
+                ffi::ffi_free(ptr)?;
+                Ok(VAL_UNIT)
+            }
+            Builtin::FfiRead => {
+                let ptr = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiRead: ptr out of i64 range".into())
+                })?;
+                let len = self.as_bigint(args[1])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiRead: len out of i64 range".into())
+                })?;
+                Ok(self.alloc_bytestring(ffi::ffi_read(ptr, len)?))
+            }
+            Builtin::FfiWrite => {
+                let ptr = self.as_bigint(args[0])?.to_i64().ok_or_else(|| {
+                    EvalError::BuiltinError("ffiWrite: ptr out of i64 range".into())
+                })?;
+                ffi::ffi_write(ptr, self.as_bytestring(args[1])?)?;
+                Ok(VAL_UNIT)
+            }
+            Builtin::FfiLoad32 => {
+                let ptr = self.as_i64_fast(args[0], "ffiLoad32")?;
+                let idx = self.as_i64_fast(args[1], "ffiLoad32")?;
+                Ok(encode_fixnum(ffi::ffi_load32(ptr, idx)? as i64))
+            }
+            Builtin::FfiStore32 => {
+                let ptr = self.as_i64_fast(args[0], "ffiStore32")?;
+                let idx = self.as_i64_fast(args[1], "ffiStore32")?;
+                let val = self.as_i64_fast(args[2], "ffiStore32")?;
+                ffi::ffi_store32(ptr, idx, val)?;
+                Ok(VAL_UNIT)
             }
         }
     }

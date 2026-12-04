@@ -4,8 +4,8 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use uplcrane::{
-    ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, Program, compile_jit, decode_flat_ast,
-    decode_program, lower_program, parse_program,
+    Constant, EvalError, ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, OutputValue, Program,
+    compile_jit, decode_flat_ast, decode_program, lower_program, parse_program,
 };
 
 fn fmt_dur(d: Duration) -> String {
@@ -82,9 +82,32 @@ fn load_flat_ast(path: &str) -> FlatAst {
     }
 }
 
+fn format_result(res: &Result<OutputValue, EvalError>, out_path: Option<&str>) -> String {
+    if let Some(path) = out_path {
+        match res {
+            Ok(OutputValue::Constant(Constant::ByteString(bs))) => {
+                fs::write(path, bs).unwrap_or_else(|e| {
+                    eprintln!("failed to write {path}: {e}");
+                    process::exit(1);
+                });
+                return format!("Ok(ByteString({} bytes -> {path}))", bs.len());
+            }
+            Ok(OutputValue::Constant(Constant::String(s))) => {
+                fs::write(path, s.as_bytes()).unwrap_or_else(|e| {
+                    eprintln!("failed to write {path}: {e}");
+                    process::exit(1);
+                });
+                return format!("Ok(String({} bytes -> {path}))", s.len());
+            }
+            _ => {}
+        }
+    }
+    format!("{res:?}")
+}
+
 fn run_eval(args: &[String]) {
     if args.is_empty() {
-        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [-v|--verbose]");
+        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [-v|--verbose]");
         process::exit(1);
     }
     let path = &args[0];
@@ -92,6 +115,7 @@ fn run_eval(args: &[String]) {
     let mut opt_level = OptLevel::Speed;
     let mut unbudgeted = false;
     let mut verbose = false;
+    let mut out_path: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -111,6 +135,13 @@ fn run_eval(args: &[String]) {
                 };
             }
             "--unbudgeted" => unbudgeted = true,
+            "--out" => {
+                i += 1;
+                out_path = Some(args.get(i).map(|s| s.as_str()).unwrap_or_else(|| {
+                    eprintln!("--out requires a file path");
+                    process::exit(1);
+                }));
+            }
             "-v" | "--verbose" => verbose = true,
             other => {
                 eprintln!("unknown flag: {other}");
@@ -158,19 +189,20 @@ fn run_eval(args: &[String]) {
         let st = compiled.stats();
         let comp_dur = init_dur + st.lazy_compile;
         let run_dur = total_run.saturating_sub(st.lazy_compile);
+        let shown = format_result(&res.value, out_path);
         if verbose {
             println!(
-                "Baseline JIT (decode {}, compile {}, funcs {}/{}, run {}, budget {:?}): {:?}",
+                "Baseline JIT (decode {}, compile {}, funcs {}/{}, run {}, budget {:?}): {}",
                 fmt_dur(dec_dur),
                 fmt_dur(comp_dur),
                 st.compiled_funcs,
                 st.total_nodes,
                 fmt_dur(run_dur),
                 res.budget_spent,
-                res.value
+                shown
             );
         } else {
-            println!("Baseline JIT ({}): {:?}", fmt_dur(run_dur), res.value);
+            println!("Baseline JIT ({}): {}", fmt_dur(run_dur), shown);
         }
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
@@ -198,18 +230,19 @@ fn run_eval(args: &[String]) {
         let res = compiled.execute(budget);
         let run_dur = t_run.elapsed();
         let st = compiled.baseline_stats();
+        let shown = format_result(&res.value, out_path);
         if verbose {
             println!(
-                "Tiered JIT (decode {}, init+lazy {}, run {}, promoted {}, budget {:?}): {:?}",
+                "Tiered JIT (decode {}, init+lazy {}, run {}, promoted {}, budget {:?}): {}",
                 fmt_dur(dec_dur),
                 fmt_dur(init_dur + st.lazy_compile),
                 fmt_dur(run_dur),
                 compiled.is_promoted(),
                 res.budget_spent,
-                res.value
+                shown
             );
         } else {
-            println!("Tiered JIT ({}): {:?}", fmt_dur(run_dur), res.value);
+            println!("Tiered JIT ({}): {}", fmt_dur(run_dur), shown);
         }
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
@@ -242,17 +275,18 @@ fn run_eval(args: &[String]) {
         let t_run = Instant::now();
         let res = compiled.execute(budget);
         let run_dur = t_run.elapsed();
+        let shown = format_result(&res.value, out_path);
         if verbose {
             println!(
-                "Eager JIT (lower {}, compile {}, run {}, budget {:?}): {:?}",
+                "Eager JIT (lower {}, compile {}, run {}, budget {:?}): {}",
                 fmt_dur(lower_dur),
                 fmt_dur(comp_dur),
                 fmt_dur(run_dur),
                 res.budget_spent,
-                res.value
+                shown
             );
         } else {
-            println!("Eager JIT ({}): {:?}", fmt_dur(run_dur), res.value);
+            println!("Eager JIT ({}): {}", fmt_dur(run_dur), shown);
         }
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
@@ -277,18 +311,19 @@ fn run_eval(args: &[String]) {
         let run_dur = t_run.elapsed();
         let st = compiled.stats();
         let comp_dur = lower_dur + init_dur + st.lazy_compile;
+        let shown = format_result(&res.value, out_path);
         if verbose {
             println!(
-                "Lazy JIT (compile {}, funcs {}/{}, run {}, budget {:?}): {:?}",
+                "Lazy JIT (compile {}, funcs {}/{}, run {}, budget {:?}): {}",
                 fmt_dur(comp_dur),
                 st.compiled_funcs,
                 st.total_funcs,
                 fmt_dur(run_dur),
                 res.budget_spent,
-                res.value
+                shown
             );
         } else {
-            println!("Lazy JIT ({}): {:?}", fmt_dur(run_dur), res.value);
+            println!("Lazy JIT ({}): {}", fmt_dur(run_dur), shown);
         }
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
@@ -311,15 +346,16 @@ fn run_eval(args: &[String]) {
         let t_run = Instant::now();
         let res = compiled.execute(ExBudget::unlimited());
         let run_dur = t_run.elapsed();
+        let shown = format_result(&res.value, out_path);
         if verbose {
             println!(
-                "JIT-Fast (compile {}, run {}): {:?}",
+                "JIT-Fast (compile {}, run {}): {}",
                 fmt_dur(comp_dur),
                 fmt_dur(run_dur),
-                res.value
+                shown
             );
         } else {
-            println!("JIT-Fast ({}): {:?}", fmt_dur(run_dur), res.value);
+            println!("JIT-Fast ({}): {}", fmt_dur(run_dur), shown);
         }
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
@@ -356,7 +392,7 @@ fn main() {
     if args.len() < 2 {
         eprintln!("uplcrane — Experimental 2-Tier JIT Runtime for Untyped Plutus Core");
         eprintln!("Usage:");
-        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [-v|--verbose]");
+        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [-v|--verbose]");
         eprintln!("  uplcrane inspect <file>");
         process::exit(1);
     }

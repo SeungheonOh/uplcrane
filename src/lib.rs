@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod baseline_jit;
 pub mod builtins;
+pub mod ffi;
 pub mod flat;
 pub mod flat_ast;
 pub mod ir;

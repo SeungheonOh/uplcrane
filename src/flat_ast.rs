@@ -281,8 +281,18 @@ fn decode_ast_node(r: &mut BitReader<'_>, ast: &mut FlatAst) -> Result<NodeId, F
         6 => FlatNode::Error,
         7 => {
             let btag = r.read_bits(7)? as u8;
-            let b = Builtin::from_flat_tag(btag)
-                .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?;
+            let b = if btag == 127 {
+                let ext = r.read_varuint_u64()?;
+                let ext_id = u32::try_from(ext).map_err(|_| {
+                    FlatError::new(format!("extended builtin ext_id {ext} out of range"))
+                })?;
+                Builtin::from_ext_id(ext_id).ok_or_else(|| {
+                    FlatError::new(format!("unknown extended builtin ext_id {ext_id}"))
+                })?
+            } else {
+                Builtin::from_flat_tag(btag)
+                    .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?
+            };
             FlatNode::Builtin(b)
         }
         8 => {

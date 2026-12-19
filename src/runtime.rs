@@ -104,6 +104,11 @@ pub const CTX_OFF_CPU_BUDGET: i32 = offset_of!(RuntimeCtx, cpu_budget) as i32;
 pub const CTX_OFF_MEM_BUDGET: i32 = offset_of!(RuntimeCtx, mem_budget) as i32;
 pub const CTX_OFF_LAZY_INNER: i32 = offset_of!(RuntimeCtx, lazy_inner) as i32;
 pub const CTX_OFF_RT_HELPERS: i32 = offset_of!(RuntimeCtx, rt_helpers) as i32;
+pub const CTX_OFF_LINEAR_MEM_BASE: i32 = offset_of!(RuntimeCtx, linear_mem_base) as i32;
+pub const CTX_OFF_LINEAR_MEM_LEN: i32 = offset_of!(RuntimeCtx, linear_mem_len) as i32;
+
+/// Pinned ILP32 guest linear memory size: 32 MiB, zero-initialized.
+pub const LINEAR_MEM_SIZE: usize = 32 * 1024 * 1024;
 
 pub const CLOSURE_HEADER_SIZE: usize = std::mem::size_of::<ClosureObj>();
 pub const DELAY_HEADER_SIZE: usize = std::mem::size_of::<DelayObj>();
@@ -263,6 +268,12 @@ pub struct RuntimeCtx {
     const_ml_len: usize,
     const_arrays_len: usize,
     const_values_len: usize,
+    /// Pinned 32 MiB zero-initialized ILP32 linear memory (`uplcrane-v2`).
+    pub linear_mem: Box<[u8]>,
+    /// Raw base of `linear_mem`, read directly by the Tier-2 Cranelift JIT.
+    pub linear_mem_base: *mut u8,
+    /// Length of `linear_mem` (always [`LINEAR_MEM_SIZE`] today).
+    pub linear_mem_len: usize,
 }
 
 #[inline]
@@ -289,6 +300,9 @@ impl RuntimeCtx {
     pub fn new(budget: ExBudget, track_budget: bool, constants: &[Constant]) -> Self {
         let mut arena = BumpArena::new();
         let (bump_ptr, bump_end) = arena.alloc_slab(64 * 1024);
+        let mut linear_mem = vec![0u8; LINEAR_MEM_SIZE].into_boxed_slice();
+        let linear_mem_base = linear_mem.as_mut_ptr();
+        let linear_mem_len = linear_mem.len();
         let mut ctx = Self {
             bump_ptr,
             bump_end,
@@ -327,6 +341,9 @@ impl RuntimeCtx {
             const_ml_len: 0,
             const_arrays_len: 0,
             const_values_len: 0,
+            linear_mem,
+            linear_mem_base,
+            linear_mem_len,
         };
         for c in constants {
             let v = ctx.alloc_constant(c);
@@ -370,6 +387,44 @@ impl RuntimeCtx {
         self.mem_budget = budget.mem;
         self.initial_budget = budget;
         self.track_budget = track_budget;
+    }
+
+    /// Shared view of the pinned 32 MiB ILP32 linear memory.
+    pub fn linear_mem(&self) -> &[u8] {
+        &self.linear_mem
+    }
+
+    /// Mutable view of the pinned 32 MiB ILP32 linear memory.
+    pub fn linear_mem_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_mem
+    }
+
+    fn mem_addr(&self, v: Val, name: &str) -> Result<usize, EvalError> {
+        let n = self.as_i64_fast(v, name)?;
+        if n < 0 || n > u32::MAX as i64 {
+            return Err(EvalError::BuiltinError(format!(
+                "{name}: linear memory address out of range: {n}"
+            )));
+        }
+        Ok(n as usize)
+    }
+
+    fn mem_check_range(
+        &self,
+        name: &str,
+        addr: usize,
+        width: usize,
+    ) -> Result<std::ops::Range<usize>, EvalError> {
+        let end = addr.checked_add(width).ok_or_else(|| {
+            EvalError::BuiltinError(format!("{name}: linear memory out of bounds"))
+        })?;
+        if end > self.linear_mem_len {
+            return Err(EvalError::BuiltinError(format!(
+                "{name}: linear memory out of bounds (addr {addr} + {width} > {})",
+                self.linear_mem_len
+            )));
+        }
+        Ok(addr..end)
     }
 
     pub fn arena_bytes_used(&self) -> usize {
@@ -2077,6 +2132,199 @@ impl RuntimeCtx {
                     _ => unreachable!(),
                 })
             }
+            Builtin::MemLoadI8
+            | Builtin::MemLoadU8
+            | Builtin::MemLoadI16
+            | Builtin::MemLoadU16
+            | Builtin::MemLoadI32
+            | Builtin::MemLoadU32
+            | Builtin::MemLoadI64 => {
+                let name = b.name();
+                let addr = self.mem_addr(args[0], name)?;
+                let width = match b {
+                    Builtin::MemLoadI8 | Builtin::MemLoadU8 => 1,
+                    Builtin::MemLoadI16 | Builtin::MemLoadU16 => 2,
+                    Builtin::MemLoadI32 | Builtin::MemLoadU32 => 4,
+                    _ => 8,
+                };
+                let range = self.mem_check_range(name, addr, width)?;
+                if b == Builtin::MemLoadI64 {
+                    let v = i64::from_le_bytes(self.linear_mem[range].try_into().unwrap());
+                    return Ok(self.alloc_bigint(BigInt::from(v)));
+                }
+                let s = &self.linear_mem[range];
+                Ok(match b {
+                    Builtin::MemLoadI8 => encode_fixnum(i8::from_le_bytes(s.try_into().unwrap()) as i64),
+                    Builtin::MemLoadU8 => encode_fixnum(s[0] as i64),
+                    Builtin::MemLoadI16 => {
+                        encode_fixnum(i16::from_le_bytes(s.try_into().unwrap()) as i64)
+                    }
+                    Builtin::MemLoadU16 => {
+                        encode_fixnum(u16::from_le_bytes(s.try_into().unwrap()) as i64)
+                    }
+                    Builtin::MemLoadI32 => {
+                        encode_fixnum(i32::from_le_bytes(s.try_into().unwrap()) as i64)
+                    }
+                    Builtin::MemLoadU32 => {
+                        encode_fixnum(u32::from_le_bytes(s.try_into().unwrap()) as i64)
+                    }
+                    _ => unreachable!(),
+                })
+            }
+            Builtin::MemStore8 | Builtin::MemStore16 | Builtin::MemStore32 | Builtin::MemStore64 => {
+                let name = b.name();
+                let addr = self.mem_addr(args[0], name)?;
+                let val = self.as_i64_fast(args[1], name)?;
+                let width = match b {
+                    Builtin::MemStore8 => 1,
+                    Builtin::MemStore16 => 2,
+                    Builtin::MemStore32 => 4,
+                    _ => 8,
+                };
+                let range = self.mem_check_range(name, addr, width)?;
+                match width {
+                    1 => self.linear_mem[range].copy_from_slice(&(val as u8).to_le_bytes()),
+                    2 => self
+                        .linear_mem[range]
+                        .copy_from_slice(&(val as u16).to_le_bytes()),
+                    4 => self
+                        .linear_mem[range]
+                        .copy_from_slice(&(val as u32).to_le_bytes()),
+                    _ => self.linear_mem[range].copy_from_slice(&val.to_le_bytes()),
+                }
+                Ok(VAL_UNIT)
+            }
+            Builtin::MemCopy | Builtin::MemMove => {
+                let name = b.name();
+                let dst = self.mem_addr(args[0], name)?;
+                let src = self.mem_addr(args[1], name)?;
+                let len = self.mem_addr(args[2], name)?;
+                self.mem_check_range(name, dst, len)?;
+                self.mem_check_range(name, src, len)?;
+                self.linear_mem.copy_within(src..src + len, dst);
+                Ok(VAL_UNIT)
+            }
+            Builtin::MemSet => {
+                let dst = self.mem_addr(args[0], "memSet")?;
+                let byte = self.as_i64_fast(args[1], "memSet")? as u8;
+                let len = self.mem_addr(args[2], "memSet")?;
+                let range = self.mem_check_range("memSet", dst, len)?;
+                self.linear_mem[range].fill(byte);
+                Ok(VAL_UNIT)
+            }
+            Builtin::MemCmp => {
+                let a = self.mem_addr(args[0], "memCmp")?;
+                let baddr = self.mem_addr(args[1], "memCmp")?;
+                let len = self.mem_addr(args[2], "memCmp")?;
+                let ra = self.mem_check_range("memCmp", a, len)?;
+                let rb = self.mem_check_range("memCmp", baddr, len)?;
+                let ord = self.linear_mem[ra].cmp(&self.linear_mem[rb]);
+                Ok(encode_fixnum(match ord {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }))
+            }
+            Builtin::MemInit => {
+                let dst = self.mem_addr(args[0], "memInit")?;
+                let (src_ptr, src_len) = {
+                    let bs = self.as_bytestring(args[1])?;
+                    (bs.as_ptr(), bs.len())
+                };
+                let range = self.mem_check_range("memInit", dst, src_len)?;
+                if src_len > 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            src_ptr,
+                            self.linear_mem.as_mut_ptr().add(range.start),
+                            src_len,
+                        );
+                    }
+                }
+                Ok(VAL_UNIT)
+            }
+            Builtin::I32Add
+            | Builtin::I32Sub
+            | Builtin::I32Mul
+            | Builtin::I32DivS
+            | Builtin::I32DivU
+            | Builtin::I32RemS
+            | Builtin::I32RemU
+            | Builtin::I32And
+            | Builtin::I32Or
+            | Builtin::I32Xor
+            | Builtin::I32Shl
+            | Builtin::I32ShrU
+            | Builtin::I32Sar
+            | Builtin::FixedMul16
+            | Builtin::FixedDiv16 => {
+                let name = b.name();
+                let a = self.as_i64_fast(args[0], name)?;
+                let bb = self.as_i64_fast(args[1], name)?;
+                let (x, y) = (a as i32, bb as i32);
+                let div_zero = || EvalError::BuiltinError(format!("{name}: division by zero"));
+                let r: Result<i64, EvalError> = match b {
+                    Builtin::I32Add => Ok(x.wrapping_add(y) as i64),
+                    Builtin::I32Sub => Ok(x.wrapping_sub(y) as i64),
+                    Builtin::I32Mul => Ok(x.wrapping_mul(y) as i64),
+                    Builtin::I32DivS => {
+                        if y == 0 {
+                            Err(div_zero())
+                        } else if x == i32::MIN && y == -1 {
+                            Err(EvalError::BuiltinError(format!(
+                                "{name}: i32::MIN / -1 overflow"
+                            )))
+                        } else {
+                            Ok((x / y) as i64)
+                        }
+                    }
+                    Builtin::I32DivU => {
+                        if y == 0 {
+                            Err(div_zero())
+                        } else {
+                            Ok(((x as u32) / (y as u32)) as i32 as i64)
+                        }
+                    }
+                    Builtin::I32RemS => {
+                        if y == 0 {
+                            Err(div_zero())
+                        } else if x == i32::MIN && y == -1 {
+                            Ok(0)
+                        } else {
+                            Ok((x % y) as i64)
+                        }
+                    }
+                    Builtin::I32RemU => {
+                        if y == 0 {
+                            Err(div_zero())
+                        } else {
+                            Ok(((x as u32) % (y as u32)) as i32 as i64)
+                        }
+                    }
+                    Builtin::I32And => Ok((x & y) as i64),
+                    Builtin::I32Or => Ok((x | y) as i64),
+                    Builtin::I32Xor => Ok((x ^ y) as i64),
+                    Builtin::I32Shl => Ok(x.wrapping_shl((bb as u32) & 31) as i64),
+                    Builtin::I32ShrU => Ok(((x as u32).wrapping_shr((bb as u32) & 31) as i32) as i64),
+                    Builtin::I32Sar => Ok(x.wrapping_shr((bb as u32) & 31) as i64),
+                    Builtin::FixedMul16 => {
+                        Ok((((x as i64).wrapping_mul(y as i64)) >> 16) as i32 as i64)
+                    }
+                    Builtin::FixedDiv16 => {
+                        if (x.unsigned_abs() >> 14) >= y.unsigned_abs() {
+                            Ok(if (x ^ y) < 0 {
+                                i32::MIN as i64
+                            } else {
+                                i32::MAX as i64
+                            })
+                        } else {
+                            Ok((((x as i64) << 16) / (y as i64)) as i32 as i64)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(encode_fixnum(r?))
+            }
         }
     }
 }
@@ -2095,7 +2343,7 @@ pub unsafe extern "C" fn rt_const(ctx: *mut RuntimeCtx, idx: u64) -> Val {
 
 pub unsafe extern "C" fn rt_make_builtin(ctx: *mut RuntimeCtx, builtin_id: u64) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let b = Builtin::from_flat_tag(builtin_id as u8).expect("valid builtin id");
+    let b = Builtin::from_builtin_id(builtin_id as u32).expect("valid builtin id");
     ctx.alloc_partial_builtin(PartialBuiltin {
         builtin: b,
         forces_remaining: b.force_count(),
@@ -2157,13 +2405,13 @@ pub unsafe extern "C" fn rt_force_slow(ctx: *mut RuntimeCtx, d: Val) -> Val {
 
 pub unsafe extern "C" fn rt_builtin_1(ctx: *mut RuntimeCtx, id: u64, a: Val) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let b = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    let b = Builtin::from_builtin_id(id as u32).expect("valid builtin id");
     ctx.eval_builtin_slice(b, &[a])
 }
 
 pub unsafe extern "C" fn rt_builtin_2(ctx: *mut RuntimeCtx, id: u64, a: Val, b: Val) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    let bi = Builtin::from_builtin_id(id as u32).expect("valid builtin id");
     ctx.eval_builtin_slice(bi, &[a, b])
 }
 
@@ -2175,7 +2423,7 @@ pub unsafe extern "C" fn rt_builtin_3(
     c: Val,
 ) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    let bi = Builtin::from_builtin_id(id as u32).expect("valid builtin id");
     ctx.eval_builtin_slice(bi, &[a, b, c])
 }
 
@@ -2188,7 +2436,7 @@ pub unsafe extern "C" fn rt_builtin_4(
     d: Val,
 ) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    let bi = Builtin::from_builtin_id(id as u32).expect("valid builtin id");
     ctx.eval_builtin_slice(bi, &[a, b, c, d])
 }
 
@@ -2203,7 +2451,7 @@ pub unsafe extern "C" fn rt_builtin_6(
     f: Val,
 ) -> Val {
     let ctx = unsafe { &mut *ctx };
-    let bi = Builtin::from_flat_tag(id as u8).expect("valid builtin id");
+    let bi = Builtin::from_builtin_id(id as u32).expect("valid builtin id");
     ctx.eval_builtin_slice(bi, &[a, b, c, d, e, f])
 }
 

@@ -390,8 +390,18 @@ fn decode_term(r: &mut BitReader<'_>) -> Result<Term, FlatError> {
         6 => Ok(Term::Error),
         7 => {
             let btag = r.read_bits(7)? as u8;
-            let b = Builtin::from_flat_tag(btag)
-                .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?;
+            let b = if btag == 127 {
+                let ext = r.read_varuint_u64()?;
+                let ext_id = u32::try_from(ext).map_err(|_| {
+                    FlatError::new(format!("extended builtin ext_id {ext} out of range"))
+                })?;
+                Builtin::from_ext_id(ext_id).ok_or_else(|| {
+                    FlatError::new(format!("unknown extended builtin ext_id {ext_id}"))
+                })?
+            } else {
+                Builtin::from_flat_tag(btag)
+                    .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?
+            };
             Ok(Term::Builtin(b))
         }
         8 => {
@@ -595,6 +605,9 @@ fn encode_term(w: &mut BitWriter, term: &Term) {
         Term::Builtin(b) => {
             w.write_bits(7, 4);
             w.write_bits(b.flat_tag() as u64, 7);
+            if let Some(ext_id) = b.ext_id() {
+                w.write_varuint_u64(ext_id as u64);
+            }
         }
         Term::Constr { tag, fields } => {
             w.write_bits(8, 4);

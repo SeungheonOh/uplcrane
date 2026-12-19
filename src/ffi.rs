@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::ast::{EvalError, PlutusData};
@@ -36,6 +37,15 @@ type FnPrepCif = unsafe extern "C" fn(
     atypes: *mut *mut FfiType,
 ) -> c_int;
 
+type FnPrepCifVar = unsafe extern "C" fn(
+    cif: *mut FfiCif,
+    abi: c_int,
+    nfixedargs: c_uint,
+    ntotalargs: c_uint,
+    rtype: *mut FfiType,
+    atypes: *mut *mut FfiType,
+) -> c_int;
+
 type FnFfiCall = unsafe extern "C" fn(
     cif: *mut FfiCif,
     fn_ptr: *const c_void,
@@ -46,12 +56,17 @@ type FnFfiCall = unsafe extern "C" fn(
 struct LibFfi {
     _handle: *mut c_void,
     prep_cif: FnPrepCif,
+    prep_cif_var: Option<FnPrepCifVar>,
     call: FnFfiCall,
     t_void: *mut FfiType,
     t_uint8: *mut FfiType,
+    t_sint8: *mut FfiType,
+    t_sint16: *mut FfiType,
+    t_uint16: *mut FfiType,
     t_sint32: *mut FfiType,
     t_uint32: *mut FfiType,
     t_sint64: *mut FfiType,
+    t_uint64: *mut FfiType,
     t_float: *mut FfiType,
     t_double: *mut FfiType,
     t_pointer: *mut FfiType,
@@ -100,12 +115,17 @@ fn libffi() -> Result<&'static LibFfi, EvalError> {
             Ok(LibFfi {
                 _handle: handle,
                 prep_cif: load_dl_sym(handle, "ffi_prep_cif")?,
+                prep_cif_var: load_dl_sym(handle, "ffi_prep_cif_var").ok(),
                 call: load_dl_sym(handle, "ffi_call")?,
                 t_void: load_dl_sym(handle, "ffi_type_void")?,
                 t_uint8: load_dl_sym(handle, "ffi_type_uint8")?,
+                t_sint8: load_dl_sym(handle, "ffi_type_sint8")?,
+                t_sint16: load_dl_sym(handle, "ffi_type_sint16")?,
+                t_uint16: load_dl_sym(handle, "ffi_type_uint16")?,
                 t_sint32: load_dl_sym(handle, "ffi_type_sint32")?,
                 t_uint32: load_dl_sym(handle, "ffi_type_uint32")?,
                 t_sint64: load_dl_sym(handle, "ffi_type_sint64")?,
+                t_uint64: load_dl_sym(handle, "ffi_type_uint64")?,
                 t_float: load_dl_sym(handle, "ffi_type_float")?,
                 t_double: load_dl_sym(handle, "ffi_type_double")?,
                 t_pointer: load_dl_sym(handle, "ffi_type_pointer")?,
@@ -119,11 +139,17 @@ fn libffi() -> Result<&'static LibFfi, EvalError> {
 enum ValType {
     Void,
     U8,
+    I8,
+    I16,
+    U16,
     I32,
     U32,
     I64,
+    U64,
+    Usize,
     Ptr,
     CStr,
+    NullableCStr,
     F32Int,
     F32Bits,
     F64Int,
@@ -144,11 +170,15 @@ impl ValType {
     fn size_align(&self) -> (usize, usize) {
         match self {
             ValType::Void => (0, 1),
-            ValType::U8 => (1, 1),
+            ValType::U8 | ValType::I8 => (1, 1),
+            ValType::I16 | ValType::U16 => (2, 2),
             ValType::I32 | ValType::U32 | ValType::F32Int | ValType::F32Bits => (4, 4),
             ValType::I64
+            | ValType::U64
+            | ValType::Usize
             | ValType::Ptr
             | ValType::CStr
+            | ValType::NullableCStr
             | ValType::F64Int
             | ValType::F64Bits => (8, 8),
             ValType::Struct { size, align, .. } => (*size, *align),
@@ -188,11 +218,17 @@ fn parse_one_type(bytes: &[u8], pos: &mut usize) -> Result<ValType, EvalError> {
     match ch {
         b'v' => Ok(ValType::Void),
         b'b' => Ok(ValType::U8),
+        b'c' => Ok(ValType::I8),
+        b'h' => Ok(ValType::I16),
+        b'H' => Ok(ValType::U16),
         b'i' => Ok(ValType::I32),
         b'u' => Ok(ValType::U32),
         b'l' => Ok(ValType::I64),
+        b'L' => Ok(ValType::U64),
+        b'z' => Ok(ValType::Usize),
         b'p' => Ok(ValType::Ptr),
         b's' => Ok(ValType::CStr),
+        b'S' => Ok(ValType::NullableCStr),
         b'f' => Ok(ValType::F32Int),
         b'F' => Ok(ValType::F32Bits),
         b'd' => Ok(ValType::F64Int),
@@ -249,10 +285,14 @@ fn build_ffi_type(
     match spec {
         ValType::Void => ffi.t_void,
         ValType::U8 => ffi.t_uint8,
+        ValType::I8 => ffi.t_sint8,
+        ValType::I16 => ffi.t_sint16,
+        ValType::U16 => ffi.t_uint16,
         ValType::I32 => ffi.t_sint32,
         ValType::U32 => ffi.t_uint32,
         ValType::I64 => ffi.t_sint64,
-        ValType::Ptr | ValType::CStr => ffi.t_pointer,
+        ValType::U64 | ValType::Usize => ffi.t_uint64,
+        ValType::Ptr | ValType::CStr | ValType::NullableCStr => ffi.t_pointer,
         ValType::F32Int | ValType::F32Bits => ffi.t_float,
         ValType::F64Int | ValType::F64Bits => ffi.t_double,
         ValType::Struct { fields, .. } => {
@@ -288,8 +328,33 @@ fn prepare_sig(sig: &str) -> Result<Arc<PreparedSig>, EvalError> {
         EvalError::BuiltinError(format!("invalid FFI signature '{sig}' (expected '<args>-><ret>')"))
     })?;
 
+    // Variadic boundary: `fixed|variadic` (e.g. "pzs|is->i" for snprintf).
+    let (fixed_part, variadic_part) = match args_part.split_once('|') {
+        Some((fixed, variadic)) => {
+            if variadic.contains('|') {
+                return Err(EvalError::BuiltinError(format!(
+                    "invalid FFI signature '{sig}' (multiple '|' variadic boundaries)"
+                )));
+            }
+            (fixed, Some(variadic))
+        }
+        None => (args_part, None),
+    };
     let mut pos = 0usize;
-    let arg_specs = parse_type_list(args_part.trim().as_bytes(), &mut pos, false)?;
+    let mut arg_specs = parse_type_list(fixed_part.trim().as_bytes(), &mut pos, false)?;
+    let nfixedargs = if let Some(variadic) = variadic_part {
+        if arg_specs.is_empty() {
+            return Err(EvalError::BuiltinError(format!(
+                "invalid FFI signature '{sig}' (variadic requires at least one fixed argument)"
+            )));
+        }
+        let nfixed = arg_specs.len();
+        let mut vpos = 0usize;
+        arg_specs.extend(parse_type_list(variadic.trim().as_bytes(), &mut vpos, false)?);
+        Some(nfixed)
+    } else {
+        None
+    };
     for a in &arg_specs {
         if matches!(a, ValType::Void) {
             return Err(EvalError::BuiltinError(format!(
@@ -317,17 +382,41 @@ fn prepare_sig(sig: &str) -> Result<Arc<PreparedSig>, EvalError> {
     let mut arg_types_ptr = arg_ptrs.into_boxed_slice();
     let mut cif = FfiCif { _opaque: [0u8; 64] };
     let status = unsafe {
-        (ffi.prep_cif)(
-            &mut cif,
-            FFI_DEFAULT_ABI,
-            arg_specs.len() as c_uint,
-            ret_ptr,
-            if arg_specs.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                arg_types_ptr.as_mut_ptr()
-            },
-        )
+        match nfixedargs {
+            Some(nfixed) => {
+                let prep_cif_var = ffi.prep_cif_var.ok_or_else(|| {
+                    EvalError::BuiltinError(
+                        "libffi missing ffi_prep_cif_var (needed for variadic signature)"
+                            .into(),
+                    )
+                })?;
+                (prep_cif_var)(
+                    &mut cif,
+                    FFI_DEFAULT_ABI,
+                    nfixed as c_uint,
+                    arg_specs.len() as c_uint,
+                    ret_ptr,
+                    if arg_specs.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        arg_types_ptr.as_mut_ptr()
+                    },
+                )
+            }
+            None => {
+                (ffi.prep_cif)(
+                    &mut cif,
+                    FFI_DEFAULT_ABI,
+                    arg_specs.len() as c_uint,
+                    ret_ptr,
+                    if arg_specs.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        arg_types_ptr.as_mut_ptr()
+                    },
+                )
+            }
+        }
     };
     if status != FFI_OK {
         return Err(EvalError::BuiltinError(format!(
@@ -359,6 +448,16 @@ fn data_as_i64(d: &PlutusData, ctx: &str) -> Result<i64, EvalError> {
     }
 }
 
+fn data_as_u64(d: &PlutusData, ctx: &str) -> Result<u64, EvalError> {
+    match d {
+        PlutusData::Integer(n) => n
+            .to_u64()
+            .or_else(|| n.to_i64().map(|v| v as u64))
+            .ok_or_else(|| EvalError::BuiltinError(format!("{ctx}: integer out of u64 range"))),
+        other => Err(EvalError::TypeError(format!("{ctx}: expected I Data, got {other}"))),
+    }
+}
+
 fn data_as_u32(d: &PlutusData, ctx: &str) -> Result<u32, EvalError> {
     match d {
         PlutusData::Integer(n) => n
@@ -380,6 +479,70 @@ fn encode_value_into(
         ValType::Void => Ok(()),
         ValType::U8 => {
             dst[0] = data_as_i64(data, "ffi(u8)")? as u8;
+            Ok(())
+        }
+        ValType::I8 => {
+            dst[0] = data_as_i64(data, "ffi(i8)")? as i8 as u8;
+            Ok(())
+        }
+        ValType::I16 => {
+            dst[..2].copy_from_slice(&(data_as_i64(data, "ffi(i16)")? as i16).to_ne_bytes());
+            Ok(())
+        }
+        ValType::U16 => {
+            dst[..2].copy_from_slice(&(data_as_u64(data, "ffi(u16)")? as u16).to_ne_bytes());
+            Ok(())
+        }
+        ValType::U64 => {
+            dst[..8].copy_from_slice(&data_as_u64(data, "ffi(u64)")?.to_ne_bytes());
+            Ok(())
+        }
+        ValType::Usize => {
+            dst[..8].copy_from_slice(&data_as_u64(data, "ffi(size_t)")?.to_ne_bytes());
+            Ok(())
+        }
+        ValType::NullableCStr => {
+            let p: usize = match data {
+                PlutusData::Constr(0, fields) if fields.is_empty() => 0,
+                PlutusData::Constr(1, fields) if fields.len() == 1 => {
+                    match &fields[0] {
+                        PlutusData::Bytes(bs) => {
+                            let cs = CString::new(bs.as_slice()).map_err(|_| {
+                                EvalError::BuiltinError("ffi(nullable cstr): interior NUL byte".into())
+                            })?;
+                            let ptr = cs.as_ptr() as usize;
+                            pinned_cstrs.push(cs);
+                            ptr
+                        }
+                        PlutusData::Integer(n) => data_as_u64(
+                            &PlutusData::Integer(n.clone()),
+                            "ffi(nullable cstr)",
+                        )? as usize,
+                        other => {
+                            return Err(EvalError::TypeError(format!(
+                                "ffi(nullable cstr): expected B Data inside Constr(1), got {other}"
+                            )));
+                        }
+                    }
+                }
+                PlutusData::Bytes(bs) => {
+                    let cs = CString::new(bs.as_slice()).map_err(|_| {
+                        EvalError::BuiltinError("ffi(nullable cstr): interior NUL byte".into())
+                    })?;
+                    let ptr = cs.as_ptr() as usize;
+                    pinned_cstrs.push(cs);
+                    ptr
+                }
+                PlutusData::Integer(n) => {
+                    data_as_u64(&PlutusData::Integer(n.clone()), "ffi(nullable cstr)")? as usize
+                }
+                other => {
+                    return Err(EvalError::TypeError(format!(
+                        "ffi(nullable cstr): expected Constr(0,[])/Constr(1,[B])/B/I Data, got {other}"
+                    )));
+                }
+            };
+            dst[..8].copy_from_slice(&p.to_ne_bytes());
             Ok(())
         }
         ValType::I32 => {
@@ -749,6 +912,25 @@ pub fn ffi_call(fn_ptr: i64, sig: &str, args: &[PlutusData]) -> Result<PlutusDat
     Ok(match &prepared.ret_spec {
         ValType::Void => PlutusData::Integer(0.into()),
         ValType::U8 => PlutusData::Integer(((ret_words[0] as u8) as i64).into()),
+        ValType::I8 => PlutusData::Integer(((rbytes[0] as i8) as i64).into()),
+        ValType::I16 => PlutusData::Integer(
+            (i16::from_ne_bytes(rbytes[..2].try_into().unwrap()) as i64).into(),
+        ),
+        ValType::U16 => PlutusData::Integer(
+            (u16::from_ne_bytes(rbytes[..2].try_into().unwrap()) as i64).into(),
+        ),
+        ValType::U64 | ValType::Usize => PlutusData::Integer(BigInt::from(ret_words[0])),
+        ValType::NullableCStr => {
+            let p = ret_words[0] as usize as *const c_char;
+            if p.is_null() {
+                PlutusData::Constr(0, Vec::new())
+            } else {
+                PlutusData::Constr(
+                    1,
+                    vec![PlutusData::Bytes(unsafe { CStr::from_ptr(p).to_bytes().to_vec() })],
+                )
+            }
+        }
         ValType::I32 => PlutusData::Integer(((ret_words[0] as i64 as i32) as i64).into()),
         ValType::U32 => PlutusData::Integer(((ret_words[0] as u32) as i64).into()),
         ValType::I64 => PlutusData::Integer((ret_words[0] as i64).into()),

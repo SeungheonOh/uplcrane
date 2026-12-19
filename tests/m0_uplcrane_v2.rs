@@ -3,12 +3,17 @@
 //! 32-bit integer and DOOM fixed-point ops — with interpreter, Tier-1
 //! Baseline JIT and Tier-2 Cranelift JIT parity.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+
 use num_bigint::BigInt;
 
-use uplcrane::runtime::{LINEAR_MEM_SIZE, RuntimeCtx, VAL_UNIT};
+use uplcrane::runtime::{LINEAR_MEM_SIZE, PartialBuiltin, RuntimeCtx, VAL_UNIT, encode_fixnum};
 use uplcrane::{
-    Builtin, Constant, ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, OutputValue, Program,
-    Term, Version, decode_flat_ast, decode_program, encode_program, lower_program, parse_program,
+    Builtin, Constant, ExBudget, FlatAst, JitConfig, JitEngine, OptLevel, OutputValue, PlutusData,
+    PlutusValue, Program, Term, Type, Version, decode_flat_ast, decode_program, encode_program,
+    lower_program, parse_program,
 };
 
 const EXTENDED: [(Builtin, u32, &str, u8); 31] = [
@@ -538,4 +543,227 @@ fn interpreter_direct_linear_mem_and_traps() {
         int_output(2147483647)
     );
     assert_eq!(VAL_UNIT, 0x01);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: LazyCompiledProgram stepping, ArenaWatermark, M0 hard gate
+// ---------------------------------------------------------------------------
+
+fn lazy_of_text(src: &str) -> uplcrane::LazyCompiledProgram {
+    let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+    let ir = lower_program(&prog).expect("lower");
+    let cfg = JitConfig {
+        track_budget: false,
+        capture_clif: false,
+        opt_level: OptLevel::Speed,
+    };
+    JitEngine::new()
+        .expect("jit engine")
+        .compile_lazy(ir, cfg)
+        .expect("lazy compile")
+}
+
+/// Snapshot of every observable `RuntimeCtx` pool length.
+fn pool_lens(ctx: &RuntimeCtx) -> [usize; 11] {
+    [
+        ctx.bigints.len(),
+        ctx.bytestrings.len(),
+        ctx.strings.len(),
+        ctx.datas.len(),
+        ctx.bls_g1s.len(),
+        ctx.bls_g2s.len(),
+        ctx.bls_mls.len(),
+        ctx.arrays.len(),
+        ctx.values.len(),
+        ctx.partial_builtins.len(),
+        ctx.logs.len(),
+    ]
+}
+
+#[test]
+fn watermark_rewinds_arena_and_all_pools_preserving_linear_mem() {
+    let lazy = lazy_of_text("(program 1.1.0 (con integer 0))");
+    let mut ctx = lazy.new_ctx(ExBudget::unlimited());
+
+    // Guest linear memory content must survive the reset untouched.
+    ctx.linear_mem_mut()[100] = 0xab;
+    ctx.linear_mem_mut()[101] = 0xcd;
+    let wm = ctx.save_watermark();
+    let lens_at_wm = pool_lens(&ctx);
+    let arena_at_wm = ctx.arena_bytes_used();
+
+    let big = BigInt::from(i64::MAX as i128 + 12345);
+    let _ = ctx.alloc_bigint(big.clone());
+    let _ = ctx.alloc_bytestring(vec![1, 2, 3, 4]);
+    let _ = ctx.alloc_string("hello watermark".into());
+    let _ = ctx.alloc_data(PlutusData::Integer(big));
+    let _ = ctx.alloc_array(0, vec![encode_fixnum(1), encode_fixnum(2)]);
+    let _ = ctx.alloc_value(PlutusValue::empty());
+    let _ = ctx.alloc_partial_builtin(PartialBuiltin {
+        builtin: Builtin::AddInteger,
+        forces_remaining: 0,
+        args: vec![encode_fixnum(3)],
+    });
+    let _ = ctx.alloc_pair(&Type::Integer, &Type::String, encode_fixnum(9), VAL_UNIT);
+    let _ = ctx.alloc_constr(0, &[encode_fixnum(1), encode_fixnum(2)]);
+    ctx.logs.push("per-frame log line".into());
+    // Force growth beyond the primary 64 KiB slab.
+    for _ in 0..50_000 {
+        let _ = ctx.alloc_constr(1, &[encode_fixnum(7); 4]);
+    }
+    assert_ne!(pool_lens(&ctx), lens_at_wm, "pools must grow after watermark");
+    assert!(ctx.arena_bytes_used() > arena_at_wm, "arena must grow after watermark");
+
+    ctx.reset_to_watermark(wm);
+
+    assert_eq!(pool_lens(&ctx), lens_at_wm, "all Vec pools rewind to watermark");
+    assert_eq!(ctx.arena_bytes_used(), arena_at_wm, "arena rewinds to watermark");
+    assert_eq!(&ctx.linear_mem()[100..102], &[0xab, 0xcd], "linear_mem preserved");
+    assert!(ctx.error.is_none(), "sticky error cleared");
+    // Digest helper over the preserved region is stable across resets.
+    let d1 = ctx.linear_mem_blake2b_256(1024);
+    ctx.reset_to_watermark(wm);
+    assert_eq!(ctx.linear_mem_blake2b_256(1024), d1);
+}
+
+#[test]
+fn lazy_stepping_preserves_init_closures_across_watermark_resets() {
+    // Constr 0 [init_fn, tick_fn, fb_info_fn]; tick allocates a String via
+    // decodeUtf8 per call, then returns frame + 7.
+    let src = "(program 1.1.0 (constr 0 \
+        (lam _u [(lam _a (con unit ())) [(builtin memInit) (con integer 64) (con bytestring #deadbeef)]]) \
+        (lam f [(lam _s [(builtin addInteger) f (con integer 7)]) [(builtin decodeUtf8) (con bytestring #6869)]]) \
+        (lam _u (constr 0 (con integer 1) (con integer 2) (con integer 3))) \
+    ))";
+    let mut lazy = lazy_of_text(src);
+    let mut ctx = lazy.new_ctx(ExBudget::unlimited());
+
+    let root = lazy.execute_val_in_ctx(&mut ctx).expect("entry");
+    let (tag, fields) = ctx.raw_constr_fields(root).expect("root Constr 0");
+    assert_eq!(tag, 0);
+    assert_eq!(fields.len(), 3);
+    let (init_fn, tick_fn, fb_info_fn) = (fields[0], fields[1], fields[2]);
+
+    assert_eq!(
+        lazy.call_closure_in_ctx(init_fn, VAL_UNIT, &mut ctx)
+            .expect("init_fn"),
+        VAL_UNIT
+    );
+    assert_eq!(&ctx.linear_mem()[64..68], &[0xde, 0xad, 0xbe, 0xef]);
+
+    let wm = ctx.save_watermark();
+    let strings_at_wm = ctx.strings.len();
+    let arena_at_wm = ctx.arena_bytes_used();
+
+    for frame in [41i64, 41, 100] {
+        let out = lazy
+            .call_closure_in_ctx(tick_fn, encode_fixnum(frame), &mut ctx)
+            .expect("tick_fn");
+        assert_eq!((out as i64) >> 1, frame + 7, "tick result at frame {frame}");
+        assert_eq!(
+            ctx.strings.len(),
+            strings_at_wm + 1,
+            "tick allocates exactly one string per frame"
+        );
+        ctx.reset_to_watermark(wm);
+        assert_eq!(ctx.strings.len(), strings_at_wm, "string pool rewound");
+        assert_eq!(ctx.arena_bytes_used(), arena_at_wm, "arena rewound");
+    }
+
+    // fb_info_fn closure also survived every reset.
+    let fb = lazy
+        .call_closure_in_ctx(fb_info_fn, VAL_UNIT, &mut ctx)
+        .expect("fb_info_fn");
+    let (fb_tag, fb_fields) = ctx.raw_constr_fields(fb).expect("fb_info Constr");
+    assert_eq!(fb_tag, 0);
+    let vals: Vec<i64> = fb_fields.iter().map(|&v| (v as i64) >> 1).collect();
+    assert_eq!(vals, vec![1, 2, 3]);
+    ctx.reset_to_watermark(wm);
+    assert_eq!(&ctx.linear_mem()[64..68], &[0xde, 0xad, 0xbe, 0xef]);
+}
+
+fn gate_example_exe() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_m0_raster_gate") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            candidates.push(anc.join("examples").join("m0_raster_gate"));
+            candidates.push(
+                anc.join("release")
+                    .join("examples")
+                    .join("m0_raster_gate"),
+            );
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/release/examples/m0_raster_gate"),
+    );
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("m0_raster_gate example binary not found; tried candidates"))
+}
+
+fn run_gate_example() -> HashMap<String, String> {
+    let out = Command::new(gate_example_exe())
+        .output()
+        .expect("spawn m0_raster_gate example");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "m0_raster_gate failed: {} stderr={}",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+/// M0 falsifiable hard abort gate: spawns `examples/m0_raster_gate` twice
+/// as independent OS processes and asserts all four gates from the exact
+/// numbers each process prints (FPS, RSS@500 vs RSS@10000, startup ms,
+/// cross-process BLAKE2b-256 of linear_mem[0..256_000]).
+#[test]
+fn m0_hard_gate_two_processes() {
+    let a = run_gate_example();
+    let b = run_gate_example();
+
+    let get = |m: &HashMap<String, String>, k: &str| -> String {
+        m.get(k)
+            .unwrap_or_else(|| panic!("missing {k} in gate output: {m:?}"))
+            .clone()
+    };
+    let fps: f64 = get(&a, "FPS").parse().expect("FPS parses");
+    let startup_ms: f64 = get(&a, "STARTUP_MS").parse().expect("STARTUP_MS parses");
+    let rss_500: u64 = get(&a, "RSS_500_BYTES").parse().expect("RSS_500 parses");
+    let rss_10000: u64 = get(&a, "RSS_10000_BYTES").parse().expect("RSS_10000 parses");
+    let rss_delta: u64 = get(&a, "RSS_DELTA_BYTES").parse().expect("RSS_DELTA parses");
+    let digest_a = get(&a, "BLAKE2B256");
+    let digest_b = get(&b, "BLAKE2B256");
+
+    println!("M0 gate run A: FPS={fps} STARTUP_MS={startup_ms} RSS_500={rss_500} RSS_10000={rss_10000} RSS_DELTA={rss_delta}");
+    println!("M0 gate run B: FPS={} STARTUP_MS={} RSS_500={} RSS_10000={}", get(&b, "FPS"), get(&b, "STARTUP_MS"), get(&b, "RSS_500_BYTES"), get(&b, "RSS_10000_BYTES"));
+    println!("M0 BLAKE2b-256 A={digest_a}");
+    println!("M0 BLAKE2b-256 B={digest_b}");
+
+    assert_eq!(get(&a, "FRAMES"), "10000");
+    assert_eq!(get(&a, "LOOP_ARITY"), "5", "pixel loop must be a FuncKind::Loop");
+    assert!(fps >= 60.0, "gate 1 failed: {fps} FPS < 60");
+    assert_eq!(rss_delta, rss_10000.saturating_sub(rss_500));
+    assert!(rss_delta < 1024 * 1024, "gate 2 failed: RSS delta {rss_delta} >= 1 MiB");
+    assert!(startup_ms < 500.0, "gate 3 failed: startup {startup_ms} ms >= 500");
+    assert_eq!(digest_a.len(), 64, "blake2b-256 hex digest is 64 chars");
+    assert!(
+        digest_a.bytes().all(|c| c.is_ascii_hexdigit()),
+        "digest must be hex: {digest_a}"
+    );
+    assert_eq!(digest_a, digest_b, "gate 4 failed: cross-process digests differ");
 }

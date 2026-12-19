@@ -173,6 +173,40 @@ impl Default for BumpArena {
     }
 }
 
+/// Host-only snapshot of a [`RuntimeCtx`] allocation watermark.
+///
+/// Taken with `save_watermark` (typically right after guest `init`), then
+/// passed to `reset_to_watermark` after each frame/step so per-frame arena
+/// and pool allocations drop to zero bytes leaked between frames while
+/// everything allocated at or before the watermark (guest closures,
+/// constants, linear memory contents) stays live. Must only be used when
+/// zero JIT frames are live.
+#[derive(Debug, Clone, Copy)]
+pub struct ArenaWatermark {
+    slabs_len: usize,
+    next_slab_words: usize,
+    bump_ptr: usize,
+    bump_end: usize,
+    bigints_len: usize,
+    bytestrings_len: usize,
+    strings_len: usize,
+    datas_len: usize,
+    g1_len: usize,
+    g2_len: usize,
+    ml_len: usize,
+    arrays_len: usize,
+    values_len: usize,
+    partial_builtins_len: usize,
+    const_table_len: usize,
+    logs_len: usize,
+    types_len: usize,
+    cpu_budget: i64,
+    mem_budget: i64,
+    initial_cpu: i64,
+    initial_mem: i64,
+    track_budget: bool,
+}
+
 #[derive(Clone)]
 pub struct PartialBuiltin {
     pub builtin: Builtin,
@@ -397,6 +431,92 @@ impl RuntimeCtx {
     /// Mutable view of the pinned 32 MiB ILP32 linear memory.
     pub fn linear_mem_mut(&mut self) -> &mut [u8] {
         &mut self.linear_mem
+    }
+
+    /// BLAKE2b-256 digest of the first `len` bytes of linear memory.
+    ///
+    /// Panics if `len > linear_mem.len()`.
+    pub fn linear_mem_blake2b_256(&self, len: usize) -> [u8; 32] {
+        assert!(
+            len <= self.linear_mem.len(),
+            "linear_mem_blake2b_256: len {len} exceeds linear memory {}",
+            self.linear_mem.len()
+        );
+        crate::builtins::blake2b_256(&self.linear_mem[..len])
+            .try_into()
+            .expect("blake2b-256 digest is 32 bytes")
+    }
+
+    /// Snapshot the current allocation watermark of this context.
+    ///
+    /// Host-only: call with zero JIT frames live (e.g. right after the
+    /// guest `init` closure returns). Pair with [`Self::reset_to_watermark`].
+    pub fn save_watermark(&self) -> ArenaWatermark {
+        ArenaWatermark {
+            slabs_len: self.arena.slabs.len(),
+            next_slab_words: self.arena.next_slab_words,
+            bump_ptr: self.bump_ptr as usize,
+            bump_end: self.bump_end as usize,
+            bigints_len: self.bigints.len(),
+            bytestrings_len: self.bytestrings.len(),
+            strings_len: self.strings.len(),
+            datas_len: self.datas.len(),
+            g1_len: self.bls_g1s.len(),
+            g2_len: self.bls_g2s.len(),
+            ml_len: self.bls_mls.len(),
+            arrays_len: self.arrays.len(),
+            values_len: self.values.len(),
+            partial_builtins_len: self.partial_builtins.len(),
+            const_table_len: self.const_table.len(),
+            logs_len: self.logs.len(),
+            types_len: self.type_interner.types.len(),
+            cpu_budget: self.cpu_budget,
+            mem_budget: self.mem_budget,
+            initial_cpu: self.initial_budget.cpu,
+            initial_mem: self.initial_budget.mem,
+            track_budget: self.track_budget,
+        }
+    }
+
+    /// Rewind arena and pool allocations to a previously saved watermark.
+    ///
+    /// Rewinds the bump cursor and truncates extra arena slabs (the primary
+    /// slab is never freed when the watermark includes it), truncates every
+    /// `Vec` pool (bigints, bytestrings, strings, datas, BLS elements,
+    /// arrays, values, partial builtins, const table, logs, interned types),
+    /// clears the sticky error, and restores the saved budgets. Arena-backed
+    /// objects (pairs, lists, constrs, closures) allocated after the
+    /// watermark are invalidated. Linear memory contents are preserved.
+    ///
+    /// Host-only: call only when zero JIT frames are live; any `Val` pointing
+    /// into post-watermark allocations must not be used afterwards.
+    pub fn reset_to_watermark(&mut self, wm: ArenaWatermark) {
+        if wm.slabs_len >= 1 && wm.slabs_len <= self.arena.slabs.len() {
+            self.arena.slabs.truncate(wm.slabs_len);
+            self.arena.next_slab_words = wm.next_slab_words;
+            self.bump_ptr = wm.bump_ptr as *mut u8;
+            self.bump_end = wm.bump_end as *mut u8;
+        }
+        self.bigints.truncate(wm.bigints_len);
+        self.bytestrings.truncate(wm.bytestrings_len);
+        self.strings.truncate(wm.strings_len);
+        self.datas.truncate(wm.datas_len);
+        self.bls_g1s.truncate(wm.g1_len);
+        self.bls_g2s.truncate(wm.g2_len);
+        self.bls_mls.truncate(wm.ml_len);
+        self.arrays.truncate(wm.arrays_len);
+        self.values.truncate(wm.values_len);
+        self.partial_builtins.truncate(wm.partial_builtins_len);
+        self.const_table.truncate(wm.const_table_len);
+        self.logs.truncate(wm.logs_len);
+        self.type_interner.types.truncate(wm.types_len);
+        let types_len = wm.types_len as u64;
+        self.type_interner.map.retain(|_, id| *id < types_len);
+        self.error = None;
+        self.cpu_budget = wm.cpu_budget;
+        self.mem_budget = wm.mem_budget;
+        self.initial_budget = ExBudget::new(wm.initial_cpu, wm.initial_mem);
+        self.track_budget = wm.track_budget;
     }
 
     fn mem_addr(&self, v: Val, name: &str) -> Result<usize, EvalError> {

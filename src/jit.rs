@@ -886,6 +886,7 @@ struct LazySharedTramps {
     clo_tramp_addr: usize,
     del_tramp_addr: usize,
     c_entry_thunk_addr: usize,
+    apply_tramp_addr: usize,
 }
 
 impl LazySharedTramps {
@@ -915,16 +916,24 @@ impl LazySharedTramps {
             &mut fb_ctx,
             &mut ctrl_plane,
         )?;
+        let apply_obj = compile_apply_trampoline(
+            isa,
+            &mut clif_ctx,
+            &mut fb_ctx,
+            &mut ctrl_plane,
+        )?;
 
         let clo_tramp_addr = pool.emit(&clo_obj)?;
         let del_tramp_addr = pool.emit(&del_obj)?;
         let c_entry_thunk_addr = pool.emit(&entry_obj)?;
+        let apply_tramp_addr = pool.emit(&apply_obj)?;
 
         Ok(Self {
             _pool: pool,
             clo_tramp_addr,
             del_tramp_addr,
             c_entry_thunk_addr,
+            apply_tramp_addr,
         })
     }
 }
@@ -980,6 +989,7 @@ pub struct LazyCompiledProgram {
     inner: Box<LazyInner>,
     entry_addr: usize,
     c_entry_thunk_addr: usize,
+    apply_tramp_addr: usize,
     _lazy_tramps: Arc<LazySharedTramps>,
     init_codegen: Duration,
     init_link: Duration,
@@ -1028,6 +1038,68 @@ impl LazyCompiledProgram {
             unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
         let val = thunk(&mut ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
         discharge_jit_val(&ctx, val, &self.inner.readback_table)
+    }
+
+    fn prepare_stepping(&self, ctx: &mut RuntimeCtx) {
+        ctx.lazy_inner = (&*self.inner as *const LazyInner) as usize;
+        ctx.cpu_budget = ctx.initial_budget.cpu;
+        ctx.mem_budget = ctx.initial_budget.mem;
+        ctx.error = None;
+    }
+
+    fn val_or_err(&self, ctx: &RuntimeCtx, val: Val) -> Result<Val, EvalError> {
+        if val == VAL_ERR {
+            return Err(ctx
+                .error
+                .clone()
+                .unwrap_or(EvalError::ExplicitError));
+        }
+        Ok(val)
+    }
+
+    /// Execute the entry term in a host-owned context without resetting it.
+    ///
+    /// Unlike [`Self::execute_in_ctx`], this does *not* rewind `ctx` to its
+    /// constant baseline: the host owns the arena/pool lifecycle (see
+    /// `RuntimeCtx::save_watermark` / `reset_to_watermark`), which is what
+    /// interactive stepping needs. Budgets are restored from
+    /// `ctx.initial_budget` and any sticky error is cleared first.
+    pub fn execute_val_in_ctx(
+        &mut self,
+        ctx: &mut RuntimeCtx,
+    ) -> Result<Val, EvalError> {
+        self.prepare_stepping(ctx);
+        let thunk: extern "C" fn(*mut RuntimeCtx, *const Val, usize) -> Val =
+            unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
+        let val = thunk(ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
+        self.val_or_err(ctx, val)
+    }
+
+    /// Call a closure `Val` in a host-owned context without resetting it.
+    ///
+    /// Lazy closures dispatch through the shared lazy trampoline on first
+    /// call (compiling the underlying Tier-2 function on demand). Budgets
+    /// are restored from `ctx.initial_budget` and any sticky error is
+    /// cleared first; arena/pool rewinding is the host's job via
+    /// `RuntimeCtx::save_watermark` / `reset_to_watermark`.
+    pub fn call_closure_in_ctx(
+        &mut self,
+        closure: Val,
+        arg: Val,
+        ctx: &mut RuntimeCtx,
+    ) -> Result<Val, EvalError> {
+        self.prepare_stepping(ctx);
+        let val = if (closure & TAG_MASK) == TAG_CLOSURE {
+            let base = (closure - TAG_CLOSURE) as *const u8;
+            let obj = unsafe { &*(base as *const ClosureObj) };
+            let env_ptr = unsafe { base.add(CLOSURE_HEADER_SIZE) as *const Val };
+            let tramp: extern "C" fn(*mut RuntimeCtx, usize, *const Val, Val) -> Val =
+                unsafe { std::mem::transmute(self.apply_tramp_addr) };
+            tramp(ctx as *mut RuntimeCtx, obj.code_ptr, env_ptr, arg)
+        } else {
+            unsafe { rt_apply_slow(ctx as *mut RuntimeCtx, closure, arg) }
+        };
+        self.val_or_err(ctx, val)
     }
 
     pub fn stats(&self) -> LazyStats {
@@ -1466,6 +1538,7 @@ fn compile_lazy_with_isa(
         inner,
         entry_addr,
         c_entry_thunk_addr: lazy_tramps.c_entry_thunk_addr,
+        apply_tramp_addr: lazy_tramps.apply_tramp_addr,
         _lazy_tramps: lazy_tramps,
         init_codegen,
         init_link,

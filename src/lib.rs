@@ -22,3 +22,4 @@ pub use jit::{
     LazyStats, OptLevel, TieredProgram, compile_jit,
 };
 pub use parser::{parse_program, parse_term};
+pub use runtime::ArenaWatermark;

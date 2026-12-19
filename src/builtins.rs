@@ -70,6 +70,40 @@ pub fn i64_mod_floor(a: i64, b: i64) -> Result<i64, EvalError> {
     }
 }
 
+/// IEEE-754 `f32` ops on raw 32-bit patterns (inputs already validated to `0..2^32`).
+pub fn f32_add(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) + f32::from_bits(b)).to_bits()
+}
+pub fn f32_sub(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) - f32::from_bits(b)).to_bits()
+}
+pub fn f32_mul(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) * f32::from_bits(b)).to_bits()
+}
+pub fn f32_div(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) / f32::from_bits(b)).to_bits()
+}
+pub fn f32_lt(a: u32, b: u32) -> bool {
+    f32::from_bits(a) < f32::from_bits(b)
+}
+
+/// IEEE-754 `f64` ops on raw 64-bit patterns carried as signed `i64` two's-complement.
+pub fn f64_add(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) + f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_sub(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) - f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_mul(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) * f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_div(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) / f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_lt(a: i64, b: i64) -> bool {
+    f64::from_bits(a as u64) < f64::from_bits(b as u64)
+}
+
 pub fn cons_bytestring(byte: &BigInt, bs: &[u8]) -> Result<Vec<u8>, EvalError> {
     let b = byte.to_u8().ok_or_else(|| {
         EvalError::BuiltinError(format!("consByteString byte out of Word8 range: {byte}"))

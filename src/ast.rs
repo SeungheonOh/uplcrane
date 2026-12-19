@@ -672,6 +672,22 @@ pub enum Builtin {
     FfiLoad32 = 108,
     FfiStore32 = 109,
     FfiLoadI8 = 110,
+    FfiStore8 = 111,
+    FfiLoadU8 = 112,
+    FfiLoad16 = 113,
+    FfiStore16 = 114,
+    FfiLoad64 = 115,
+    FfiStore64 = 116,
+    F32Add = 117,
+    F32Sub = 118,
+    F32Mul = 119,
+    F32Div = 120,
+    F32Lt = 121,
+    F64Add = 122,
+    F64Sub = 123,
+    F64Mul = 124,
+    F64Div = 125,
+    F64Lt = 126,
 }
 
 impl Builtin {
@@ -790,7 +806,20 @@ impl Builtin {
             | Builtin::FfiRead
             | Builtin::FfiWrite
             | Builtin::FfiLoad32
-            | Builtin::FfiLoadI8 => 2,
+            | Builtin::FfiLoadI8
+            | Builtin::FfiLoadU8
+            | Builtin::FfiLoad16
+            | Builtin::FfiLoad64
+            | Builtin::F32Add
+            | Builtin::F32Sub
+            | Builtin::F32Mul
+            | Builtin::F32Div
+            | Builtin::F32Lt
+            | Builtin::F64Add
+            | Builtin::F64Sub
+            | Builtin::F64Mul
+            | Builtin::F64Div
+            | Builtin::F64Lt => 2,
 
             Builtin::SliceByteString
             | Builtin::VerifyEd25519Signature
@@ -806,7 +835,10 @@ impl Builtin {
             | Builtin::ExpModInteger
             | Builtin::LookupCoin
             | Builtin::FfiCall
-            | Builtin::FfiStore32 => 3,
+            | Builtin::FfiStore32
+            | Builtin::FfiStore8
+            | Builtin::FfiStore16
+            | Builtin::FfiStore64 => 3,
 
             Builtin::InsertCoin => 4,
 
@@ -927,6 +959,22 @@ impl Builtin {
             Builtin::FfiLoad32 => "ffiLoad32",
             Builtin::FfiStore32 => "ffiStore32",
             Builtin::FfiLoadI8 => "ffiLoadI8",
+            Builtin::FfiStore8 => "ffiStore8",
+            Builtin::FfiLoadU8 => "ffiLoadU8",
+            Builtin::FfiLoad16 => "ffiLoad16",
+            Builtin::FfiStore16 => "ffiStore16",
+            Builtin::FfiLoad64 => "ffiLoad64",
+            Builtin::FfiStore64 => "ffiStore64",
+            Builtin::F32Add => "f32Add",
+            Builtin::F32Sub => "f32Sub",
+            Builtin::F32Mul => "f32Mul",
+            Builtin::F32Div => "f32Div",
+            Builtin::F32Lt => "f32Lt",
+            Builtin::F64Add => "f64Add",
+            Builtin::F64Sub => "f64Sub",
+            Builtin::F64Mul => "f64Mul",
+            Builtin::F64Div => "f64Div",
+            Builtin::F64Lt => "f64Lt",
         }
     }
 
@@ -1043,6 +1091,22 @@ impl Builtin {
             "ffiLoad32" => Builtin::FfiLoad32,
             "ffiStore32" => Builtin::FfiStore32,
             "ffiLoadI8" => Builtin::FfiLoadI8,
+            "ffiStore8" => Builtin::FfiStore8,
+            "ffiLoadU8" => Builtin::FfiLoadU8,
+            "ffiLoad16" => Builtin::FfiLoad16,
+            "ffiStore16" => Builtin::FfiStore16,
+            "ffiLoad64" => Builtin::FfiLoad64,
+            "ffiStore64" => Builtin::FfiStore64,
+            "f32Add" => Builtin::F32Add,
+            "f32Sub" => Builtin::F32Sub,
+            "f32Mul" => Builtin::F32Mul,
+            "f32Div" => Builtin::F32Div,
+            "f32Lt" => Builtin::F32Lt,
+            "f64Add" => Builtin::F64Add,
+            "f64Sub" => Builtin::F64Sub,
+            "f64Mul" => Builtin::F64Mul,
+            "f64Div" => Builtin::F64Div,
+            "f64Lt" => Builtin::F64Lt,
             _ => return None,
         })
     }
@@ -1052,8 +1116,8 @@ impl Builtin {
     }
 
     pub const fn from_flat_tag(tag: u8) -> Option<Self> {
-        if tag <= 110 {
-            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=110.
+        if tag <= 126 {
+            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=126.
             Some(unsafe { std::mem::transmute::<u8, Builtin>(tag) })
         } else {
             None

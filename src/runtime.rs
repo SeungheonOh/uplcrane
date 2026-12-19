@@ -2009,6 +2009,74 @@ impl RuntimeCtx {
                 let idx = self.as_i64_fast(args[1], "ffiLoadI8")?;
                 Ok(encode_fixnum(ffi::ffi_load_i8(ptr, idx)? as i64))
             }
+            Builtin::FfiStore8 => {
+                let ptr = self.as_i64_fast(args[0], "ffiStore8")?;
+                let idx = self.as_i64_fast(args[1], "ffiStore8")?;
+                let val = self.as_i64_fast(args[2], "ffiStore8")?;
+                ffi::ffi_store8(ptr, idx, val)?;
+                Ok(VAL_UNIT)
+            }
+            Builtin::FfiLoadU8 => {
+                let ptr = self.as_i64_fast(args[0], "ffiLoadU8")?;
+                let idx = self.as_i64_fast(args[1], "ffiLoadU8")?;
+                Ok(encode_fixnum(ffi::ffi_load_u8(ptr, idx)? as i64))
+            }
+            Builtin::FfiLoad16 => {
+                let ptr = self.as_i64_fast(args[0], "ffiLoad16")?;
+                let idx = self.as_i64_fast(args[1], "ffiLoad16")?;
+                Ok(encode_fixnum(ffi::ffi_load16(ptr, idx)? as i64))
+            }
+            Builtin::FfiStore16 => {
+                let ptr = self.as_i64_fast(args[0], "ffiStore16")?;
+                let idx = self.as_i64_fast(args[1], "ffiStore16")?;
+                let val = self.as_i64_fast(args[2], "ffiStore16")?;
+                ffi::ffi_store16(ptr, idx, val)?;
+                Ok(VAL_UNIT)
+            }
+            Builtin::FfiLoad64 => {
+                let ptr = self.as_i64_fast(args[0], "ffiLoad64")?;
+                let idx = self.as_i64_fast(args[1], "ffiLoad64")?;
+                Ok(self.alloc_bigint(BigInt::from(ffi::ffi_load64(ptr, idx)?)))
+            }
+            Builtin::FfiStore64 => {
+                let ptr = self.as_i64_fast(args[0], "ffiStore64")?;
+                let idx = self.as_i64_fast(args[1], "ffiStore64")?;
+                let val = self.as_i64_fast(args[2], "ffiStore64")?;
+                ffi::ffi_store64(ptr, idx, val)?;
+                Ok(VAL_UNIT)
+            }
+            Builtin::F32Add | Builtin::F32Sub | Builtin::F32Mul | Builtin::F32Div | Builtin::F32Lt => {
+                let name = b.name();
+                let a = self.as_i64_fast(args[0], name)?;
+                let c = self.as_i64_fast(args[1], name)?;
+                let to_bits = |v: i64| -> Result<u32, EvalError> {
+                    u32::try_from(v).map_err(|_| {
+                        EvalError::BuiltinError(format!("{name}: f32 bits out of u32 range: {v}"))
+                    })
+                };
+                let (a, c) = (to_bits(a)?, to_bits(c)?);
+                Ok(match b {
+                    Builtin::F32Add => encode_fixnum(builtins::f32_add(a, c) as i64),
+                    Builtin::F32Sub => encode_fixnum(builtins::f32_sub(a, c) as i64),
+                    Builtin::F32Mul => encode_fixnum(builtins::f32_mul(a, c) as i64),
+                    Builtin::F32Div => encode_fixnum(builtins::f32_div(a, c) as i64),
+                    Builtin::F32Lt => encode_bool(builtins::f32_lt(a, c)),
+                    _ => unreachable!(),
+                })
+            }
+            Builtin::F64Add | Builtin::F64Sub | Builtin::F64Mul | Builtin::F64Div | Builtin::F64Lt => {
+                let name = b.name();
+                let a = self.as_i64_fast(args[0], name)?;
+                let c = self.as_i64_fast(args[1], name)?;
+                Ok(match b {
+                    Builtin::F64Add => self.alloc_bigint(BigInt::from(builtins::f64_add(a, c))),
+                    Builtin::F64Sub => self.alloc_bigint(BigInt::from(builtins::f64_sub(a, c))),
+                    Builtin::F64Mul => self.alloc_bigint(BigInt::from(builtins::f64_mul(a, c))),
+                    Builtin::F64Div => self.alloc_bigint(BigInt::from(builtins::f64_div(a, c))),
+                    Builtin::F64Lt => encode_bool(builtins::f64_lt(a, c)),
+                    _ => unreachable!(),
+                })
+            }
         }
     }
 }

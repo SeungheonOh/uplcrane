@@ -623,6 +623,75 @@ pub fn ffi_load_i8(ptr: i64, idx: i64) -> Result<i8, EvalError> {
     Ok(unsafe { *((ptr as usize as *const i8).add(idx as usize)) })
 }
 
+pub fn ffi_store8(ptr: i64, idx: i64, val: i64) -> Result<(), EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiStore8: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiStore8: negative index".into()));
+    }
+    unsafe {
+        *((ptr as usize as *mut u8).add(idx as usize)) = val as u8;
+    }
+    Ok(())
+}
+
+pub fn ffi_load_u8(ptr: i64, idx: i64) -> Result<u8, EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiLoadU8: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiLoadU8: negative index".into()));
+    }
+    Ok(unsafe { *((ptr as usize as *const u8).add(idx as usize)) })
+}
+
+pub fn ffi_load16(ptr: i64, idx: i64) -> Result<i16, EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiLoad16: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiLoad16: negative index".into()));
+    }
+    Ok(unsafe { *((ptr as usize as *const i16).add(idx as usize)) })
+}
+
+pub fn ffi_store16(ptr: i64, idx: i64, val: i64) -> Result<(), EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiStore16: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiStore16: negative index".into()));
+    }
+    unsafe {
+        *((ptr as usize as *mut i16).add(idx as usize)) = val as i16;
+    }
+    Ok(())
+}
+
+pub fn ffi_load64(ptr: i64, idx: i64) -> Result<i64, EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiLoad64: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiLoad64: negative index".into()));
+    }
+    Ok(unsafe { *((ptr as usize as *const i64).add(idx as usize)) })
+}
+
+pub fn ffi_store64(ptr: i64, idx: i64, val: i64) -> Result<(), EvalError> {
+    if ptr == 0 {
+        return Err(EvalError::BuiltinError("ffiStore64: null pointer".into()));
+    }
+    if idx < 0 {
+        return Err(EvalError::BuiltinError("ffiStore64: negative index".into()));
+    }
+    unsafe {
+        *((ptr as usize as *mut i64).add(idx as usize)) = val;
+    }
+    Ok(())
+}
+
 pub fn ffi_call(fn_ptr: i64, sig: &str, args: &[PlutusData]) -> Result<PlutusData, EvalError> {
     if fn_ptr == 0 {
         return Err(EvalError::BuiltinError(format!(

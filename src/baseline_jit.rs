@@ -813,7 +813,7 @@ impl<'a> BaselineFnCompiler<'a> {
                 self.a.emit_call_rt2_imm(
                     RtHelper::MakeBuiltin as usize,
                     Reg::Ctx,
-                    b.flat_tag() as i64,
+                    b.builtin_id() as i64,
                 );
                 true
             }
@@ -1264,7 +1264,7 @@ impl<'a> BaselineFnCompiler<'a> {
                 self.a.bind_label(slow_lbl);
                 self.a.emit_call_builtin2_slots(
                     RtHelper::Builtin2 as usize,
-                    b.flat_tag() as i64,
+                    b.builtin_id() as i64,
                     arg_slots[0],
                     arg_slots[1],
                 );
@@ -1292,7 +1292,7 @@ impl<'a> BaselineFnCompiler<'a> {
                 self.a.bind_label(slow_lbl);
                 self.a.emit_call_builtin2_slots(
                     RtHelper::Builtin2 as usize,
-                    b.flat_tag() as i64,
+                    b.builtin_id() as i64,
                     arg_slots[0],
                     arg_slots[1],
                 );
@@ -1301,7 +1301,7 @@ impl<'a> BaselineFnCompiler<'a> {
                 self.a.bind_label(merge_lbl);
             }
             _ => {
-                let bid = b.flat_tag() as i64;
+                let bid = b.builtin_id() as i64;
                 match arg_slots.len() {
                     1 => {
                         self.a.emit_call_builtin1_slot(

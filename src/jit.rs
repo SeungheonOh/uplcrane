@@ -1,7 +1,7 @@
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::entity::EntityRef;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
     AbiParam, BlockArg, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlags, SigRef,
@@ -28,7 +28,8 @@ use crate::ir::{
 };
 use crate::runtime::{
     CLOSURE_HEADER_SIZE, CONSTR_HEADER_SIZE, CTX_OFF_BUMP_END, CTX_OFF_BUMP_PTR,
-    CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_MEM_BUDGET, ClosureObj, DELAY_HEADER_SIZE,
+    CTX_OFF_CPU_BUDGET, CTX_OFF_LAZY_INNER, CTX_OFF_LINEAR_MEM_BASE, CTX_OFF_LINEAR_MEM_LEN,
+    CTX_OFF_MEM_BUDGET, ClosureObj, DELAY_HEADER_SIZE,
     HEAP_ARRAY, HEAP_BYTESTRING, HEAP_CONSTR, HEAP_LIST, ListObj, RuntimeCtx, SLICE_OFF_DATA_PTR,
     SLICE_OFF_LEN, TAG_CLOSURE, TAG_DELAY, TAG_HEAP, TAG_MASK, VAL_ERR, VAL_FALSE, VAL_TRUE,
     VAL_UNIT, Val, rt_alloc_slow, rt_apply_slow, rt_builtin_1, rt_builtin_2, rt_builtin_3,
@@ -885,6 +886,7 @@ struct LazySharedTramps {
     clo_tramp_addr: usize,
     del_tramp_addr: usize,
     c_entry_thunk_addr: usize,
+    apply_tramp_addr: usize,
 }
 
 impl LazySharedTramps {
@@ -914,16 +916,24 @@ impl LazySharedTramps {
             &mut fb_ctx,
             &mut ctrl_plane,
         )?;
+        let apply_obj = compile_apply_trampoline(
+            isa,
+            &mut clif_ctx,
+            &mut fb_ctx,
+            &mut ctrl_plane,
+        )?;
 
         let clo_tramp_addr = pool.emit(&clo_obj)?;
         let del_tramp_addr = pool.emit(&del_obj)?;
         let c_entry_thunk_addr = pool.emit(&entry_obj)?;
+        let apply_tramp_addr = pool.emit(&apply_obj)?;
 
         Ok(Self {
             _pool: pool,
             clo_tramp_addr,
             del_tramp_addr,
             c_entry_thunk_addr,
+            apply_tramp_addr,
         })
     }
 }
@@ -979,6 +989,7 @@ pub struct LazyCompiledProgram {
     inner: Box<LazyInner>,
     entry_addr: usize,
     c_entry_thunk_addr: usize,
+    apply_tramp_addr: usize,
     _lazy_tramps: Arc<LazySharedTramps>,
     init_codegen: Duration,
     init_link: Duration,
@@ -1027,6 +1038,68 @@ impl LazyCompiledProgram {
             unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
         let val = thunk(&mut ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
         discharge_jit_val(&ctx, val, &self.inner.readback_table)
+    }
+
+    fn prepare_stepping(&self, ctx: &mut RuntimeCtx) {
+        ctx.lazy_inner = (&*self.inner as *const LazyInner) as usize;
+        ctx.cpu_budget = ctx.initial_budget.cpu;
+        ctx.mem_budget = ctx.initial_budget.mem;
+        ctx.error = None;
+    }
+
+    fn val_or_err(&self, ctx: &RuntimeCtx, val: Val) -> Result<Val, EvalError> {
+        if val == VAL_ERR {
+            return Err(ctx
+                .error
+                .clone()
+                .unwrap_or(EvalError::ExplicitError));
+        }
+        Ok(val)
+    }
+
+    /// Execute the entry term in a host-owned context without resetting it.
+    ///
+    /// Unlike [`Self::execute_in_ctx`], this does *not* rewind `ctx` to its
+    /// constant baseline: the host owns the arena/pool lifecycle (see
+    /// `RuntimeCtx::save_watermark` / `reset_to_watermark`), which is what
+    /// interactive stepping needs. Budgets are restored from
+    /// `ctx.initial_budget` and any sticky error is cleared first.
+    pub fn execute_val_in_ctx(
+        &mut self,
+        ctx: &mut RuntimeCtx,
+    ) -> Result<Val, EvalError> {
+        self.prepare_stepping(ctx);
+        let thunk: extern "C" fn(*mut RuntimeCtx, *const Val, usize) -> Val =
+            unsafe { std::mem::transmute(self.c_entry_thunk_addr) };
+        let val = thunk(ctx as *mut RuntimeCtx, ptr::null(), self.entry_addr);
+        self.val_or_err(ctx, val)
+    }
+
+    /// Call a closure `Val` in a host-owned context without resetting it.
+    ///
+    /// Lazy closures dispatch through the shared lazy trampoline on first
+    /// call (compiling the underlying Tier-2 function on demand). Budgets
+    /// are restored from `ctx.initial_budget` and any sticky error is
+    /// cleared first; arena/pool rewinding is the host's job via
+    /// `RuntimeCtx::save_watermark` / `reset_to_watermark`.
+    pub fn call_closure_in_ctx(
+        &mut self,
+        closure: Val,
+        arg: Val,
+        ctx: &mut RuntimeCtx,
+    ) -> Result<Val, EvalError> {
+        self.prepare_stepping(ctx);
+        let val = if (closure & TAG_MASK) == TAG_CLOSURE {
+            let base = (closure - TAG_CLOSURE) as *const u8;
+            let obj = unsafe { &*(base as *const ClosureObj) };
+            let env_ptr = unsafe { base.add(CLOSURE_HEADER_SIZE) as *const Val };
+            let tramp: extern "C" fn(*mut RuntimeCtx, usize, *const Val, Val) -> Val =
+                unsafe { std::mem::transmute(self.apply_tramp_addr) };
+            tramp(ctx as *mut RuntimeCtx, obj.code_ptr, env_ptr, arg)
+        } else {
+            unsafe { rt_apply_slow(ctx as *mut RuntimeCtx, closure, arg) }
+        };
+        self.val_or_err(ctx, val)
     }
 
     pub fn stats(&self) -> LazyStats {
@@ -1465,6 +1538,7 @@ fn compile_lazy_with_isa(
         inner,
         entry_addr,
         c_entry_thunk_addr: lazy_tramps.c_entry_thunk_addr,
+        apply_tramp_addr: lazy_tramps.apply_tramp_addr,
         _lazy_tramps: lazy_tramps,
         init_codegen,
         init_link,
@@ -2213,7 +2287,7 @@ impl<'a> FnCompiler<'a> {
             IrExpr::BuiltinVal(b_kind) => {
                 self.add_steps(1);
                 let fref = self.rt_ref(RtHelper::MakeBuiltin, 2, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid]);
                 Some(self.b.inst_results(call)[0])
             }
@@ -3005,7 +3079,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3046,7 +3120,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3087,7 +3161,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3129,7 +3203,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3174,7 +3248,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin3, 5, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b, c]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3215,12 +3289,287 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
                 self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
 
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::FfiStore8 | Builtin::FfiStore16 | Builtin::FfiStore64 => {
+                let a = args[0];
+                let b = args[1];
+                let c = args[2];
+                let ab_or = self.b.ins().bor(a, b);
+                let abc_or = self.b.ins().bor(ab_or, c);
+                let all_fix = self.b.ins().band_imm(abc_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, all_fix, 0);
+                let ptr_nz = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let idx_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, b, 0);
+                let ok1 = self.b.ins().band(is_fix, ptr_nz);
+                let fast_ok = self.b.ins().band(ok1, idx_nn);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let raw_ptr = self.b.ins().sshr_imm(a, 1);
+                let raw_idx = self.b.ins().sshr_imm(b, 1);
+                let raw_val = self.b.ins().sshr_imm(c, 1);
+                let (byte_off, val_ty) = match b_kind {
+                    Builtin::FfiStore8 => (raw_idx, types::I8),
+                    Builtin::FfiStore16 => (self.b.ins().ishl_imm(raw_idx, 1), types::I16),
+                    _ => (self.b.ins().ishl_imm(raw_idx, 3), types::I64),
+                };
+                let addr = self.b.ins().iadd(raw_ptr, byte_off);
+                if val_ty == types::I64 {
+                    self.b.ins().store(MemFlags::new(), raw_val, addr, 0);
+                } else {
+                    let v = self.b.ins().ireduce(val_ty, raw_val);
+                    self.b.ins().store(MemFlags::new(), v, addr, 0);
+                }
+                let unit = self.b.ins().iconst(types::I64, VAL_UNIT as i64);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(unit)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin3, 5, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b, c]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::FfiLoadU8 | Builtin::FfiLoad16 => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let ptr_nz = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let idx_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, b, 0);
+                let ok1 = self.b.ins().band(is_fix, ptr_nz);
+                let fast_ok = self.b.ins().band(ok1, idx_nn);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let raw_ptr = self.b.ins().sshr_imm(a, 1);
+                let raw_idx = self.b.ins().sshr_imm(b, 1);
+                let byte_off = if b_kind == Builtin::FfiLoad16 {
+                    self.b.ins().ishl_imm(raw_idx, 1)
+                } else {
+                    raw_idx
+                };
+                let addr = self.b.ins().iadd(raw_ptr, byte_off);
+                let encoded = if b_kind == Builtin::FfiLoadU8 {
+                    let v8 = self.b.ins().load(types::I8, MemFlags::new(), addr, 0);
+                    let v64 = self.b.ins().uextend(types::I64, v8);
+                    self.b.ins().ishl_imm(v64, 1)
+                } else if b_kind == Builtin::FfiLoad16 {
+                    let v16 = self.b.ins().load(types::I16, MemFlags::new(), addr, 0);
+                    let v64 = self.b.ins().sextend(types::I64, v16);
+                    self.b.ins().ishl_imm(v64, 1)
+                } else {
+                    let v8 = self.b.ins().load(types::I8, MemFlags::new(), addr, 0);
+                    let v64 = self.b.ins().sextend(types::I64, v8);
+                    self.b.ins().ishl_imm(v64, 1)
+                };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::FfiLoad64 => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let ptr_nz = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let idx_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, b, 0);
+                let ok1 = self.b.ins().band(is_fix, ptr_nz);
+                let fast_ok = self.b.ins().band(ok1, idx_nn);
+                let fast_blk = self.b.create_block();
+                let ok_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let raw_ptr = self.b.ins().sshr_imm(a, 1);
+                let raw_idx = self.b.ins().sshr_imm(b, 1);
+                let byte_off = self.b.ins().ishl_imm(raw_idx, 3);
+                let addr = self.b.ins().iadd(raw_ptr, byte_off);
+                let raw = self.b.ins().load(types::I64, MemFlags::new(), addr, 0);
+                let shifted = self.b.ins().ishl_imm(raw, 1);
+                let back = self.b.ins().sshr_imm(shifted, 1);
+                let fits = self.b.ins().icmp(IntCC::Equal, back, raw);
+                self.b.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+                self.b.seal_block(ok_blk);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(shifted)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::F32Add | Builtin::F32Sub | Builtin::F32Mul | Builtin::F32Div | Builtin::F32Lt => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let a_raw = self.b.ins().sshr_imm(a, 1);
+                let b_raw = self.b.ins().sshr_imm(b, 1);
+                let a_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, a_raw, 0);
+                let b_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, b_raw, 0);
+                let a_lt = self.b.ins().icmp_imm(IntCC::SignedLessThan, a_raw, 4294967296);
+                let b_lt = self.b.ins().icmp_imm(IntCC::SignedLessThan, b_raw, 4294967296);
+                let ok1 = self.b.ins().band(is_fix, a_nn);
+                let ok2 = self.b.ins().band(ok1, b_nn);
+                let ok3 = self.b.ins().band(ok2, a_lt);
+                let fast_ok = self.b.ins().band(ok3, b_lt);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a32 = self.b.ins().ireduce(types::I32, a_raw);
+                let b32 = self.b.ins().ireduce(types::I32, b_raw);
+                let fa = self.b.ins().bitcast(types::F32, MemFlags::new(), a32);
+                let fb = self.b.ins().bitcast(types::F32, MemFlags::new(), b32);
+                let encoded = if b_kind == Builtin::F32Lt {
+                    let cmp = self.b.ins().fcmp(FloatCC::LessThan, fa, fb);
+                    let ext = self.b.ins().uextend(types::I64, cmp);
+                    let scaled = self.b.ins().imul_imm(ext, 8);
+                    self.b.ins().iadd_imm(scaled, VAL_FALSE as i64)
+                } else {
+                    let fr = match b_kind {
+                        Builtin::F32Add => self.b.ins().fadd(fa, fb),
+                        Builtin::F32Sub => self.b.ins().fsub(fa, fb),
+                        Builtin::F32Mul => self.b.ins().fmul(fa, fb),
+                        _ => self.b.ins().fdiv(fa, fb),
+                    };
+                    let r32 = self.b.ins().bitcast(types::I32, MemFlags::new(), fr);
+                    let r64 = self.b.ins().uextend(types::I64, r32);
+                    self.b.ins().ishl_imm(r64, 1)
+                };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::F64Add | Builtin::F64Sub | Builtin::F64Mul | Builtin::F64Div => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let fast_blk = self.b.create_block();
+                let ok_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a_raw = self.b.ins().sshr_imm(a, 1);
+                let b_raw = self.b.ins().sshr_imm(b, 1);
+                let fa = self.b.ins().bitcast(types::F64, MemFlags::new(), a_raw);
+                let fb = self.b.ins().bitcast(types::F64, MemFlags::new(), b_raw);
+                let fr = match b_kind {
+                    Builtin::F64Add => self.b.ins().fadd(fa, fb),
+                    Builtin::F64Sub => self.b.ins().fsub(fa, fb),
+                    Builtin::F64Mul => self.b.ins().fmul(fa, fb),
+                    _ => self.b.ins().fdiv(fa, fb),
+                };
+                let raw = self.b.ins().bitcast(types::I64, MemFlags::new(), fr);
+                let shifted = self.b.ins().ishl_imm(raw, 1);
+                let back = self.b.ins().sshr_imm(shifted, 1);
+                let fits = self.b.ins().icmp(IntCC::Equal, back, raw);
+                self.b.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+                self.b.seal_block(ok_blk);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(shifted)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::F64Lt => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let both_fix = self.b.ins().band_imm(ab_or, 1);
+                let is_fix = self.b.ins().icmp_imm(IntCC::Equal, both_fix, 0);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a_raw = self.b.ins().sshr_imm(a, 1);
+                let b_raw = self.b.ins().sshr_imm(b, 1);
+                let fa = self.b.ins().bitcast(types::F64, MemFlags::new(), a_raw);
+                let fb = self.b.ins().bitcast(types::F64, MemFlags::new(), b_raw);
+                let cmp = self.b.ins().fcmp(FloatCC::LessThan, fa, fb);
+                let ext = self.b.ins().uextend(types::I64, cmp);
+                let scaled = self.b.ins().imul_imm(ext, 8);
+                let encoded = self.b.ins().iadd_imm(scaled, VAL_FALSE as i64);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
                 self.b.switch_to_block(merge_blk);
                 self.b.seal_block(merge_blk);
                 self.b.block_params(merge_blk)[0]
@@ -3279,7 +3628,7 @@ impl<'a> FnCompiler<'a> {
                 self.b.switch_to_block(slow_blk);
                 self.b.seal_block(slow_blk);
                 let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
                 let slow_res = self.b.inst_results(call)[0];
                 self.emit_err_check(slow_res);
@@ -3289,8 +3638,360 @@ impl<'a> FnCompiler<'a> {
                 self.b.seal_block(merge_blk);
                 self.b.block_params(merge_blk)[0]
             }
+            Builtin::I32Add
+            | Builtin::I32Sub
+            | Builtin::I32Mul
+            | Builtin::I32And
+            | Builtin::I32Or
+            | Builtin::I32Xor
+            | Builtin::I32Shl
+            | Builtin::I32ShrU
+            | Builtin::I32Sar => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a32 = { let r = self.b.ins().sshr_imm(a, 1); self.b.ins().ireduce(types::I32, r) };
+                let b32 = { let r = self.b.ins().sshr_imm(b, 1); self.b.ins().ireduce(types::I32, r) };
+                let r32 = match b_kind {
+                    Builtin::I32Add => self.b.ins().iadd(a32, b32),
+                    Builtin::I32Sub => self.b.ins().isub(a32, b32),
+                    Builtin::I32Mul => self.b.ins().imul(a32, b32),
+                    Builtin::I32And => self.b.ins().band(a32, b32),
+                    Builtin::I32Or => self.b.ins().bor(a32, b32),
+                    Builtin::I32Xor => self.b.ins().bxor(a32, b32),
+                    Builtin::I32Shl => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().ishl(a32, sh)
+                    }
+                    Builtin::I32ShrU => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().ushr(a32, sh)
+                    }
+                    _ => {
+                        let sh = self.b.ins().band_imm(b32, 31);
+                        self.b.ins().sshr(a32, sh)
+                    }
+                };
+                let encoded = { let e = self.b.ins().sextend(types::I64, r32); self.b.ins().ishl_imm(e, 1) };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::I32DivS | Builtin::I32DivU | Builtin::I32RemS | Builtin::I32RemU => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let a32 = { let r = self.b.ins().sshr_imm(a, 1); self.b.ins().ireduce(types::I32, r) };
+                let b32 = { let r = self.b.ins().sshr_imm(b, 1); self.b.ins().ireduce(types::I32, r) };
+                let b_nz = self.b.ins().icmp_imm(IntCC::NotEqual, b32, 0);
+                let ok0 = self.b.ins().band(is_fix, b_nz);
+                // Exclude MIN/-1 from fast path (slow path traps DivS, yields 0 RemS);
+                // hardware div would fault on that input.
+                let fast_ok = if b_kind == Builtin::I32DivS || b_kind == Builtin::I32RemS {
+                    let is_min = self.b.ins().icmp_imm(IntCC::Equal, a32, i32::MIN as i64);
+                    let is_m1 = self.b.ins().icmp_imm(IntCC::Equal, b32, -1);
+                    let bad = self.b.ins().band(is_min, is_m1);
+                    let not_bad = self.b.ins().bnot(bad);
+                    self.b.ins().band(ok0, not_bad)
+                } else {
+                    ok0
+                };
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let r32 = match b_kind {
+                    Builtin::I32DivS => self.b.ins().sdiv(a32, b32),
+                    Builtin::I32DivU => self.b.ins().udiv(a32, b32),
+                    Builtin::I32RemS => self.b.ins().srem(a32, b32),
+                    _ => self.b.ins().urem(a32, b32),
+                };
+                let encoded = { let e = self.b.ins().sextend(types::I64, r32); self.b.ins().ishl_imm(e, 1) };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::FixedMul16 => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a32 = { let r = self.b.ins().sshr_imm(a, 1); self.b.ins().ireduce(types::I32, r) };
+                let b32 = { let r = self.b.ins().sshr_imm(b, 1); self.b.ins().ireduce(types::I32, r) };
+                let a64 = self.b.ins().sextend(types::I64, a32);
+                let b64 = self.b.ins().sextend(types::I64, b32);
+                let prod = self.b.ins().imul(a64, b64);
+                let shifted = self.b.ins().sshr_imm(prod, 16);
+                let r32 = self.b.ins().ireduce(types::I32, shifted);
+                let encoded = { let e = self.b.ins().sextend(types::I64, r32); self.b.ins().ishl_imm(e, 1) };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::FixedDiv16 => {
+                let a = args[0];
+                let b = args[1];
+                let ab_or = self.b.ins().bor(a, b);
+                let is_fix = { let m = self.b.ins().band_imm(ab_or, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let fast_blk = self.b.create_block();
+                let sat_blk = self.b.create_block();
+                let norm_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(is_fix, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let a32 = { let r = self.b.ins().sshr_imm(a, 1); self.b.ins().ireduce(types::I32, r) };
+                let b32 = { let r = self.b.ins().sshr_imm(b, 1); self.b.ins().ireduce(types::I32, r) };
+                let a64 = self.b.ins().sextend(types::I64, a32);
+                let b64 = self.b.ins().sextend(types::I64, b32);
+                let a_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, a64, 0);
+                let a_abs = { let n = self.b.ins().ineg(a64); self.b.ins().select(a_neg, n, a64) };
+                let b_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, b64, 0);
+                let b_abs = { let n = self.b.ins().ineg(b64); self.b.ins().select(b_neg, n, b64) };
+                let lhs = self.b.ins().ushr_imm(a_abs, 14);
+                let cond_sat = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, lhs, b_abs);
+                self.b.ins().brif(cond_sat, sat_blk, &[], norm_blk, &[]);
+                self.b.switch_to_block(sat_blk);
+                self.b.seal_block(sat_blk);
+                let xor64 = { let x = self.b.ins().bxor(a32, b32); self.b.ins().sextend(types::I64, x) };
+                let sign_neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, xor64, 0);
+                let sat_min = self.b.ins().iconst(types::I64, i32::MIN as i64);
+                let sat_max = self.b.ins().iconst(types::I64, i32::MAX as i64);
+                let sat_val = self.b.ins().select(sign_neg, sat_min, sat_max);
+                let sat_enc = self.b.ins().ishl_imm(sat_val, 1);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(sat_enc)]);
+                self.b.switch_to_block(norm_blk);
+                self.b.seal_block(norm_blk);
+                let shifted = self.b.ins().ishl_imm(a64, 16);
+                let q = self.b.ins().sdiv(shifted, b64);
+                let r32 = self.b.ins().ireduce(types::I32, q);
+                let norm_enc = { let e = self.b.ins().sextend(types::I64, r32); self.b.ins().ishl_imm(e, 1) };
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(norm_enc)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::MemLoadI8
+            | Builtin::MemLoadU8
+            | Builtin::MemLoadI16
+            | Builtin::MemLoadU16
+            | Builtin::MemLoadI32
+            | Builtin::MemLoadU32
+            | Builtin::MemLoadI64 => {
+                let a = args[0];
+                let width: i64 = match b_kind {
+                    Builtin::MemLoadI8 | Builtin::MemLoadU8 => 1,
+                    Builtin::MemLoadI16 | Builtin::MemLoadU16 => 2,
+                    Builtin::MemLoadI32 | Builtin::MemLoadU32 => 4,
+                    _ => 8,
+                };
+                let trusted = MemFlags::trusted();
+                let raw = self.b.ins().sshr_imm(a, 1);
+                let mem_len = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_LEN);
+                let raw_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
+                let end = self.b.ins().iadd_imm(raw, width);
+                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, mem_len);
+                let ok1 = self.b.ins().band(raw_nn, in_bounds);
+                let is_fix = { let m = self.b.ins().band_imm(a, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let fast_ok = self.b.ins().band(is_fix, ok1);
+                let fast_blk = self.b.create_block();
+                let ok_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let base = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+                let addr = self.b.ins().iadd(base, raw);
+                let flags = MemFlags::new();
+                let encoded = match b_kind {
+                    Builtin::MemLoadI8 => {
+                        let v = self.b.ins().load(types::I8, flags, addr, 0);
+                        { let e = self.b.ins().sextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    Builtin::MemLoadU8 => {
+                        let v = self.b.ins().load(types::I8, flags, addr, 0);
+                        { let e = self.b.ins().uextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    Builtin::MemLoadI16 => {
+                        let v = self.b.ins().load(types::I16, flags, addr, 0);
+                        { let e = self.b.ins().sextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    Builtin::MemLoadU16 => {
+                        let v = self.b.ins().load(types::I16, flags, addr, 0);
+                        { let e = self.b.ins().uextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    Builtin::MemLoadI32 => {
+                        let v = self.b.ins().load(types::I32, flags, addr, 0);
+                        { let e = self.b.ins().sextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    Builtin::MemLoadU32 => {
+                        let v = self.b.ins().load(types::I32, flags, addr, 0);
+                        { let e = self.b.ins().uextend(types::I64, v); self.b.ins().ishl_imm(e, 1) }
+                    }
+                    _ => {
+                        let v = self.b.ins().load(types::I64, flags, addr, 0);
+                        let shifted = self.b.ins().ishl_imm(v, 1);
+                        let back = self.b.ins().sshr_imm(shifted, 1);
+                        let fits = self.b.ins().icmp(IntCC::Equal, back, v);
+                        self.b.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                        self.b.switch_to_block(ok_blk);
+                        self.b.seal_block(ok_blk);
+                        self.b.ins().jump(merge_blk, &[BlockArg::Value(shifted)]);
+                        // Fall through value unused on the fits path; slow path
+                        // below overwrites merge via its own jump. Emit shifted.
+                        shifted
+                    }
+                };
+                if b_kind == Builtin::MemLoadI64 {
+                    // ok_blk already jumped to merge; slow_blk still needs sealing
+                    // and its jump. The fast_blk fallthrough terminator was the
+                    // brif above, so switch to slow here.
+                    self.b.switch_to_block(slow_blk);
+                    self.b.seal_block(slow_blk);
+                    let fref = self.rt_ref(RtHelper::Builtin1, 3, true);
+                    let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                    let call = self.b.ins().call(fref, &[self.ctx_val, bid, a]);
+                    let slow_res = self.b.inst_results(call)[0];
+                    self.emit_err_check(slow_res);
+                    self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                } else {
+                    let _ = encoded;
+                    self.b.seal_block(ok_blk);
+                    self.b.ins().jump(merge_blk, &[BlockArg::Value(encoded)]);
+                    self.b.switch_to_block(slow_blk);
+                    self.b.seal_block(slow_blk);
+                    let fref = self.rt_ref(RtHelper::Builtin1, 3, true);
+                    let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                    let call = self.b.ins().call(fref, &[self.ctx_val, bid, a]);
+                    let slow_res = self.b.inst_results(call)[0];
+                    self.emit_err_check(slow_res);
+                    self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                }
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
+            Builtin::MemStore8 | Builtin::MemStore16 | Builtin::MemStore32 | Builtin::MemStore64 => {
+                let a = args[0];
+                let b = args[1];
+                let width: i64 = match b_kind {
+                    Builtin::MemStore8 => 1,
+                    Builtin::MemStore16 => 2,
+                    Builtin::MemStore32 => 4,
+                    _ => 8,
+                };
+                let trusted = MemFlags::trusted();
+                let or_ab = self.b.ins().bor(a, b);
+                let is_fix = { let m = self.b.ins().band_imm(or_ab, 1); self.b.ins().icmp_imm(IntCC::Equal, m, 0) };
+                let raw = self.b.ins().sshr_imm(a, 1);
+                let mem_len = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_LEN);
+                let raw_nn = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
+                let end = self.b.ins().iadd_imm(raw, width);
+                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, mem_len);
+                let ok1 = self.b.ins().band(raw_nn, in_bounds);
+                let fast_ok = self.b.ins().band(is_fix, ok1);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge_blk = self.b.create_block();
+                self.b.append_block_param(merge_blk, types::I64);
+                self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let base = self.b.ins().load(types::I64, trusted, self.ctx_val, CTX_OFF_LINEAR_MEM_BASE);
+                let addr = self.b.ins().iadd(base, raw);
+                let raw_val = self.b.ins().sshr_imm(b, 1);
+                let flags = MemFlags::new();
+                match b_kind {
+                    Builtin::MemStore8 => {
+                        let v = self.b.ins().ireduce(types::I8, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    Builtin::MemStore16 => {
+                        let v = self.b.ins().ireduce(types::I16, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    Builtin::MemStore32 => {
+                        let v = self.b.ins().ireduce(types::I32, raw_val);
+                        self.b.ins().store(flags, v, addr, 0);
+                    }
+                    _ => {
+                        self.b.ins().store(flags, raw_val, addr, 0);
+                    }
+                }
+                let unit = self.b.ins().iconst(types::I64, VAL_UNIT as i64);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(unit)]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let fref = self.rt_ref(RtHelper::Builtin2, 4, true);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
+                let call = self.b.ins().call(fref, &[self.ctx_val, bid, a, b]);
+                let slow_res = self.b.inst_results(call)[0];
+                self.emit_err_check(slow_res);
+                self.b.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+                self.b.switch_to_block(merge_blk);
+                self.b.seal_block(merge_blk);
+                self.b.block_params(merge_blk)[0]
+            }
             _ => {
-                let bid = self.b.ins().iconst(types::I64, b_kind.flat_tag() as i64);
+                let bid = self.b.ins().iconst(types::I64, b_kind.builtin_id() as i64);
                 let res = match args.len() {
                     1 => {
                         let fref = self.rt_ref(RtHelper::Builtin1, 3, true);

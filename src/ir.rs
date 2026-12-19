@@ -151,6 +151,9 @@ pub enum IrExpr {
     UnboundVar(String),
 }
 
+/// Maximum live loop-carried variables for Tier-2 `FuncKind::Loop` detection.
+pub const MAX_LOOP_ARITY: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CombKind {
     Z1,
@@ -212,6 +215,9 @@ struct Lowerer {
     constants: Vec<Constant>,
     keep_readback: bool,
     comb_by_abs_depth: Vec<(usize, CombKind)>,
+    /// Bindings holding a `Constr(0, [...])` whose fields may be combinators:
+    /// abs depth -> per-field combinator kind (for `Case` propagation).
+    packed_comb_by_abs_depth: Vec<(usize, Vec<Option<CombKind>>)>,
     active_loops_by_self: Vec<(usize, LoopScope)>,
     let_loops_by_abs_depth: Vec<(usize, LetLoopBinding)>,
     in_tail: bool,
@@ -226,6 +232,7 @@ impl Lowerer {
             constants: Vec::new(),
             keep_readback,
             comb_by_abs_depth: Vec::new(),
+            packed_comb_by_abs_depth: Vec::new(),
             active_loops_by_self: Vec::new(),
             let_loops_by_abs_depth: Vec::new(),
             in_tail: false,
@@ -371,6 +378,13 @@ impl Lowerer {
         if self.comb_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
             self.comb_by_abs_depth.pop();
         }
+        if self
+            .packed_comb_by_abs_depth
+            .last()
+            .is_some_and(|&(d, _)| d == abs_depth)
+        {
+            self.packed_comb_by_abs_depth.pop();
+        }
         if self.let_loops_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
             self.let_loops_by_abs_depth.pop();
         }
@@ -439,6 +453,35 @@ impl Lowerer {
         res
     }
 
+    fn comb_kind_at_abs(&self, abs: usize) -> Option<CombKind> {
+        self.comb_by_abs_depth
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == abs)
+            .map(|&(_, ck)| ck)
+    }
+
+    fn packed_combs_at_abs(&self, abs: usize) -> Option<Vec<Option<CombKind>>> {
+        self.packed_comb_by_abs_depth
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == abs)
+            .map(|(_, fields)| fields.clone())
+    }
+
+    /// Per-field combinator kinds if `scrutinee` is a packed
+    /// `Constr(0, [...])` literal or a variable bound to one.
+    fn packed_combs_for_scrutinee(&self, scrutinee: &Term) -> Vec<Option<CombKind>> {
+        match scrutinee {
+            Term::Constr { fields, .. } => fields.iter().map(|f| self.detect_comb_ref(f)).collect(),
+            Term::Var(v) if v.index >= 1 && v.index <= self.binding_count => {
+                let abs = self.binding_count - v.index;
+                self.packed_combs_at_abs(abs).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn detect_comb_ref(&self, term: &Term) -> Option<CombKind> {
         if let Some(ck) = detect_comb(term) {
             return Some(ck);
@@ -448,12 +491,45 @@ impl Lowerer {
             && v.index <= self.binding_count
         {
             let abs = self.binding_count - v.index;
-            return self
-                .comb_by_abs_depth
-                .iter()
-                .rev()
-                .find(|&&(d, _)| d == abs)
-                .map(|&(_, ck)| ck);
+            return self.comb_kind_at_abs(abs);
+        }
+        // See through `Case (Constr (0, [comb]), [lam f. f])` (and the
+        // variable-packed spelling) produced by Compact.prelude-style
+        // packing: the whole Case evaluates to the packed combinator.
+        if let Term::Case {
+            scrutinee,
+            branches,
+        } = term
+            && branches.len() == 1
+        {
+            let k = count_leading_lams(&branches[0]);
+            let mut cur = &branches[0];
+            for _ in 0..k {
+                match cur {
+                    Term::Lam { body, .. } => cur = body,
+                    _ => break,
+                }
+            }
+            if let Term::Var(v) = cur {
+                if v.index >= 1 && v.index <= k {
+                    let field_idx = v.index - 1;
+                    return match scrutinee.as_ref() {
+                        Term::Constr { fields, .. } if field_idx < fields.len() => {
+                            self.detect_comb_ref(&fields[field_idx])
+                        }
+                        Term::Var(sv) if sv.index >= 1 && sv.index <= self.binding_count => {
+                            let abs = self.binding_count - sv.index;
+                            self.packed_combs_at_abs(abs)
+                                .and_then(|fields| fields.into_iter().nth(field_idx).flatten())
+                        }
+                        _ => None,
+                    };
+                }
+                if v.index > k {
+                    let abs = self.binding_count + k - v.index;
+                    return self.comb_kind_at_abs(abs);
+                }
+            }
         }
         None
     }
@@ -475,7 +551,7 @@ impl Lowerer {
         while let Term::Lam { body, .. } = loop_body {
             arity += 1;
             loop_body = body;
-            if arity > 6 {
+            if arity > MAX_LOOP_ARITY {
                 return None;
             }
         }
@@ -587,6 +663,7 @@ impl Lowerer {
         &mut self,
         scrutinee: &Term,
         branches: &[Term],
+        field_combs: &[Option<CombKind>],
     ) -> Result<IrExpr, EvalError> {
         let scrutinee_ir = Box::new(self.lower_non_tail(scrutinee)?);
         let saved_tail = self.in_tail;
@@ -596,10 +673,14 @@ impl Lowerer {
             let k = count_leading_lams(b);
             let mut field_locals = Vec::with_capacity(k);
             let mut cur = b;
-            for _ in 0..k {
+            for j in 0..k {
                 let loc = self.alloc_extra_local();
                 field_locals.push(loc);
+                let abs_depth = self.binding_count;
                 self.bind_param_at(loc);
+                if let Some(Some(ck)) = field_combs.get(j) {
+                    self.comb_by_abs_depth.push((abs_depth, *ck));
+                }
                 match cur {
                     Term::Lam { body, .. } => cur = body,
                     _ => unreachable!(),
@@ -615,7 +696,7 @@ impl Lowerer {
                 if k == 0 {
                     Some(Box::new(self.lower_term(b)?))
                 } else {
-                    Some(Box::new(self.lower_case_branch(b)?.fallback))
+                    Some(Box::new(self.lower_case_branch(b, field_combs)?.fallback))
                 }
             } else {
                 None
@@ -677,17 +758,18 @@ impl Lowerer {
                 scrutinee,
                 branches,
             } => {
+                let field_combs = self.packed_combs_for_scrutinee(scrutinee);
                 if !self.active_loops_by_self.is_empty()
                     && branches.iter().any(|b| self.term_mentions_active_self(b, 0))
                 {
-                    return self.lower_inline_case(scrutinee, branches);
+                    return self.lower_inline_case(scrutinee, branches, &field_combs);
                 }
                 let scrutinee = Box::new(self.lower_non_tail(scrutinee)?);
                 let saved_tail = self.in_tail;
                 self.in_tail = false;
                 let mut lowered_branches = Vec::with_capacity(branches.len());
                 for b in branches {
-                    lowered_branches.push(self.lower_case_branch(b)?);
+                    lowered_branches.push(self.lower_case_branch(b, &field_combs)?);
                 }
                 self.in_tail = saved_tail;
                 Ok(IrExpr::Case {
@@ -898,6 +980,7 @@ impl Lowerer {
                     enum PendingBinding {
                         None,
                         Comb(CombKind),
+                        Packed(Vec<Option<CombKind>>),
                         LetLoop(LetLoopBinding),
                     }
 
@@ -938,6 +1021,15 @@ impl Lowerer {
                                 arity,
                                 capture_abs_depths,
                             }));
+                        } else if let Term::Constr { fields, .. } = arg {
+                            let packed: Vec<Option<CombKind>> =
+                                fields.iter().map(|f| self.detect_comb_ref(f)).collect();
+                            lowered_rhs.push(self.lower_non_tail(arg)?);
+                            if packed.iter().any(|c| c.is_some()) {
+                                pending_bindings.push(PendingBinding::Packed(packed));
+                            } else {
+                                pending_bindings.push(PendingBinding::None);
+                            }
                         } else {
                             lowered_rhs.push(self.lower_non_tail(arg)?);
                             pending_bindings.push(PendingBinding::None);
@@ -956,6 +1048,9 @@ impl Lowerer {
                         match pb {
                             PendingBinding::Comb(ck) => {
                                 self.comb_by_abs_depth.push((abs_depth, ck));
+                            }
+                            PendingBinding::Packed(fields) => {
+                                self.packed_comb_by_abs_depth.push((abs_depth, fields));
                             }
                             PendingBinding::LetLoop(ll) => {
                                 self.let_loops_by_abs_depth.push((abs_depth, ll));
@@ -1006,7 +1101,11 @@ impl Lowerer {
         }
     }
 
-    fn lower_case_branch(&mut self, branch: &Term) -> Result<IrCaseBranch, EvalError> {
+    fn lower_case_branch(
+        &mut self,
+        branch: &Term,
+        field_combs: &[Option<CombKind>],
+    ) -> Result<IrCaseBranch, EvalError> {
         let k = count_leading_lams(branch);
         if k == 0 {
             let fallback = self.lower_term(branch)?;
@@ -1027,7 +1126,11 @@ impl Lowerer {
 
         self.alloc_case_target(k);
         for j in 0..k {
+            let abs_depth = self.binding_count;
             self.bind_param_at(j as LocalId);
+            if let Some(Some(ck)) = field_combs.get(j) {
+                self.comb_by_abs_depth.push((abs_depth, *ck));
+            }
         }
         let body = self.lower_term(cur)?;
         for _ in 0..k {

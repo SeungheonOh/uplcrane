@@ -1,3 +1,5 @@
+#[cfg(feature = "cranelift")]
+mod imp {
 use std::env;
 use std::fs;
 use std::process;
@@ -442,7 +444,7 @@ fn run_inspect(args: &[String]) {
     println!("{}", compiled.clif_ir.unwrap_or_default());
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("uplcrane — Experimental 2-Tier JIT Runtime for Untyped Plutus Core");
@@ -460,4 +462,17 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+}
+
+#[cfg(feature = "cranelift")]
+fn main() {
+    imp::main()
+}
+
+#[cfg(not(feature = "cranelift"))]
+fn main() {
+    eprintln!("uplcrane: the native JIT CLI requires the `cranelift` feature");
+    eprintln!("(this build was compiled with --no-default-features, e.g. for wasm32)");
 }

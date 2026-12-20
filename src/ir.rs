@@ -151,6 +151,119 @@ pub enum IrExpr {
     UnboundVar(String),
 }
 
+impl Drop for IrExpr {
+    /// Dismantle deep IR bodies iteratively: `Let` chains mirror the
+    /// source term's sequence depth (thousands), and derived drop
+    /// recursion overflows 2 MiB test-thread stacks.
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            IrExpr::Var(_)
+                | IrExpr::Fixnum(_)
+                | IrExpr::Bool(_)
+                | IrExpr::Unit
+                | IrExpr::Const(_)
+                | IrExpr::Error
+                | IrExpr::BuiltinVal(_)
+                | IrExpr::MakeClosure { .. }
+                | IrExpr::MakeDelay { .. }
+                | IrExpr::CallCaseTarget { .. }
+                | IrExpr::UnboundVar(_)
+        ) {
+            return;
+        }
+        // `IrExpr` implements `Drop`, so children cannot be moved out
+        // of an owned expr; swap each child slot for an `Error` shell
+        // and queue the extracted child instead.
+        fn take_children(expr: &mut IrExpr, work: &mut Vec<IrExpr>) {
+            fn take_box(slot: &mut Box<IrExpr>) -> IrExpr {
+                *std::mem::replace(slot, Box::new(IrExpr::Error))
+            }
+            match expr {
+                IrExpr::Let { rhs, body, .. } => {
+                    let rhs = take_box(rhs);
+                    let body = take_box(body);
+                    work.push(rhs);
+                    work.push(body);
+                }
+                IrExpr::AddSteps { inner, .. } => work.push(take_box(inner)),
+                IrExpr::Apply { func, arg } => {
+                    let func = take_box(func);
+                    let arg = take_box(arg);
+                    work.push(func);
+                    work.push(arg);
+                }
+                IrExpr::Force { expr } => work.push(take_box(expr)),
+                IrExpr::SaturatedBuiltin { args, .. } => {
+                    work.extend(std::mem::take(args))
+                }
+                IrExpr::IfThenElse {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let cond = take_box(cond);
+                    let then_branch = take_box(then_branch);
+                    let else_branch = take_box(else_branch);
+                    work.push(cond);
+                    work.push(then_branch);
+                    work.push(else_branch);
+                }
+                IrExpr::ChooseList {
+                    list,
+                    nil_branch,
+                    cons_branch,
+                    ..
+                } => {
+                    let list = take_box(list);
+                    let nil_branch = take_box(nil_branch);
+                    let cons_branch = take_box(cons_branch);
+                    work.push(list);
+                    work.push(nil_branch);
+                    work.push(cons_branch);
+                }
+                IrExpr::Constr { fields, .. } => work.extend(std::mem::take(fields)),
+                IrExpr::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    let scrutinee = take_box(scrutinee);
+                    work.push(scrutinee);
+                    work.extend(
+                        std::mem::take(branches)
+                            .into_iter()
+                            .map(|b| b.fallback),
+                    );
+                }
+                IrExpr::InlineCase {
+                    scrutinee,
+                    branches,
+                } => {
+                    let scrutinee = take_box(scrutinee);
+                    work.push(scrutinee);
+                    for branch in std::mem::take(branches) {
+                        work.push(*branch.body);
+                        if let Some(fallback) = branch.fallback {
+                            work.push(*fallback);
+                        }
+                    }
+                }
+                IrExpr::LoopContinue { args, .. } => {
+                    work.extend(std::mem::take(args))
+                }
+                IrExpr::CallLoop { args, .. } => work.extend(std::mem::take(args)),
+                _ => {}
+            }
+        }
+        let mut work: Vec<IrExpr> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut expr) = work.pop() {
+            take_children(&mut expr, &mut work);
+        }
+    }
+}
+
 /// Maximum live loop-carried variables for Tier-2 `FuncKind::Loop` detection.
 pub const MAX_LOOP_ARITY: usize = 16;
 
@@ -1577,11 +1690,43 @@ fn peel_builtin_apply<'a>(term: &'a Term) -> Option<(Builtin, Vec<&'a Term>)> {
 }
 
 pub fn lower_program(prog: &Program) -> Result<IrModule, EvalError> {
-    lower_program_impl(prog, false)
+    lower_program_on_large_stack(prog, false)
 }
 
 pub fn lower_program_with_readback(prog: &Program) -> Result<IrModule, EvalError> {
-    lower_program_impl(prog, true)
+    lower_program_on_large_stack(prog, true)
+}
+
+/// `lower_term` recurses along let/Apply chains that generated programs
+/// nest thousands deep, overflowing default 2 MiB test-thread stacks;
+/// run the lowering on a dedicated 64 MiB-stack thread.
+fn lower_program_on_large_stack(
+    prog: &Program,
+    keep_readback: bool,
+) -> Result<IrModule, EvalError> {
+    // wasm32 has no threads; the host links a large stack instead.
+    #[cfg(target_arch = "wasm32")]
+    {
+        return lower_program_impl(prog, keep_readback);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const STACK_BYTES: usize = 64 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || lower_program_impl(prog, keep_readback))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(e) => Err(EvalError::TypeError(format!(
+                    "cannot spawn IR lowering thread: {e}"
+                ))),
+            }
+        });
+    }
 }
 
 fn lower_program_impl(prog: &Program, keep_readback: bool) -> Result<IrModule, EvalError> {

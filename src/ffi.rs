@@ -1,3 +1,56 @@
+//! Native libffi bridge (feature `cranelift` only; stubbed otherwise so
+//! `uplcrane` compiles on `wasm32-unknown-unknown` with no C deps).
+
+#[cfg(feature = "cranelift")]
+pub use imp::*;
+
+#[cfg(not(feature = "cranelift"))]
+mod stub {
+    use crate::ast::{EvalError, PlutusData};
+    fn unavailable<T>() -> Result<T, EvalError> {
+        Err(EvalError::BuiltinError(
+            "ffi builtins unavailable without the `cranelift` feature".into(),
+        ))
+    }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_open(_name: &str) -> Result<i64, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_sym(_handle: i64, _sym: &str) -> Result<i64, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_alloc(_size: i64) -> Result<i64, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_free(_ptr: i64) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_read(_ptr: i64, _len: i64) -> Result<Vec<u8>, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_write(_ptr: i64, _bytes: &[u8]) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_load32(_ptr: i64, _idx: i64) -> Result<i32, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_store32(_ptr: i64, _idx: i64, _val: i64) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_load_i8(_ptr: i64, _idx: i64) -> Result<i8, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_store8(_ptr: i64, _idx: i64, _val: i64) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_load_u8(_ptr: i64, _idx: i64) -> Result<u8, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_load16(_ptr: i64, _idx: i64) -> Result<i16, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_store16(_ptr: i64, _idx: i64, _val: i64) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_load64(_ptr: i64, _idx: i64) -> Result<i64, EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_store64(_ptr: i64, _idx: i64, _val: i64) -> Result<(), EvalError> { unavailable() }
+    #[cfg(not(feature = "cranelift"))]
+    pub fn ffi_call(_fn_ptr: i64, _sig: &str, _args: &[PlutusData]) -> Result<PlutusData, EvalError> { unavailable() }
+}
+
+#[cfg(not(feature = "cranelift"))]
+pub use stub::*;
+
+#[cfg(feature = "cranelift")]
+mod imp {
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -961,4 +1014,6 @@ pub fn ffi_call(fn_ptr: i64, sig: &str, args: &[PlutusData]) -> Result<PlutusDat
         }
         ValType::Struct { size, .. } => PlutusData::Bytes(rbytes[..*size].to_vec()),
     })
+}
+
 }

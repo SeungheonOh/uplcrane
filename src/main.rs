@@ -1,3 +1,5 @@
+#[cfg(feature = "cranelift")]
+mod imp {
 use std::env;
 use std::fs;
 use std::process;
@@ -115,15 +117,37 @@ fn format_result(res: &Result<OutputValue, EvalError>, out_path: Option<&str>) -
     format!("{res:?}")
 }
 
+/// Exit code for a finished eval: `1` on trap, the (masked to `0..=255`)
+/// integer result under `--exit-int`, otherwise `None` (exit `0`).
+fn process_exit_code(res: &Result<OutputValue, EvalError>, exit_int: bool) -> Option<i32> {
+    match res {
+        Err(_) => Some(1),
+        Ok(OutputValue::Constant(Constant::Integer(n))) if exit_int => {
+            let modulus = num_bigint::BigInt::from(256);
+            let masked = ((n % &modulus) + &modulus) % &modulus;
+            let code = masked.to_string().parse::<i32>().unwrap_or(0);
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
+fn maybe_exit(res: &Result<OutputValue, EvalError>, exit_int: bool) {
+    if let Some(code) = process_exit_code(res, exit_int) {
+        process::exit(code);
+    }
+}
+
 fn run_eval(args: &[String]) {
     if args.is_empty() {
-        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [-v|--verbose]");
+        eprintln!("usage: uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [--exit-int] [-v|--verbose]");
         process::exit(1);
     }
     let path = &args[0];
     let mut engine_mode = "eager";
     let mut opt_level = OptLevel::Speed;
     let mut unbudgeted = false;
+    let mut exit_int = false;
     let mut verbose = false;
     let mut out_path: Option<&str> = None;
     let mut apply_strings: Vec<String> = Vec::new();
@@ -146,6 +170,7 @@ fn run_eval(args: &[String]) {
                 };
             }
             "--unbudgeted" => unbudgeted = true,
+            "--exit-int" => exit_int = true,
             "--out" => {
                 i += 1;
                 out_path = Some(args.get(i).map(|s| s.as_str()).unwrap_or_else(|| {
@@ -230,6 +255,7 @@ fn run_eval(args: &[String]) {
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
         }
+        maybe_exit(&res.value, exit_int);
     }
 
     if engine_mode == "tiered" {
@@ -274,6 +300,7 @@ fn run_eval(args: &[String]) {
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
         }
+        maybe_exit(&res.value, exit_int);
         return;
     }
 
@@ -318,6 +345,7 @@ fn run_eval(args: &[String]) {
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
         }
+        maybe_exit(&res.value, exit_int);
     }
 
     if engine_mode == "lazy" || engine_mode == "all" {
@@ -355,6 +383,7 @@ fn run_eval(args: &[String]) {
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
         }
+        maybe_exit(&res.value, exit_int);
     }
 
     if engine_mode == "fast" || engine_mode == "all" {
@@ -387,6 +416,7 @@ fn run_eval(args: &[String]) {
         if !res.logs.is_empty() {
             println!("  logs: {:?}", res.logs);
         }
+        maybe_exit(&res.value, exit_int);
     }
 }
 
@@ -414,12 +444,12 @@ fn run_inspect(args: &[String]) {
     println!("{}", compiled.clif_ir.unwrap_or_default());
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("uplcrane — Experimental 2-Tier JIT Runtime for Untyped Plutus Core");
         eprintln!("Usage:");
-        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [-v|--verbose]");
+        eprintln!("  uplcrane eval <file> [--engine baseline|tiered|eager|lazy|fast|all] [--opt none|speed] [--unbudgeted] [--out <path>] [--apply-string <str>] [--exit-int] [-v|--verbose]");
         eprintln!("  uplcrane inspect <file>");
         process::exit(1);
     }
@@ -432,4 +462,17 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+}
+
+#[cfg(feature = "cranelift")]
+fn main() {
+    imp::main()
+}
+
+#[cfg(not(feature = "cranelift"))]
+fn main() {
+    eprintln!("uplcrane: the native JIT CLI requires the `cranelift` feature");
+    eprintln!("(this build was compiled with --no-default-features, e.g. for wasm32)");
 }

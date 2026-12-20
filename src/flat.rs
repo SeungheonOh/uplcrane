@@ -349,7 +349,36 @@ impl BitWriter {
     }
 }
 
+/// Decode a flat program. Runs on a dedicated 64 MiB-stack thread: term
+/// decoding recurses along let/Apply chains that generated programs nest
+/// thousands deep, overflowing default 2 MiB test-thread stacks.
 pub fn decode_program(bytes: &[u8]) -> Result<Program, FlatError> {
+    // wasm32 has no threads; the host links a large stack instead.
+    #[cfg(target_arch = "wasm32")]
+    {
+        return decode_program_inner(bytes);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const STACK_BYTES: usize = 64 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || decode_program_inner(bytes))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(e) => Err(FlatError::new(format!(
+                    "cannot spawn decode thread: {e}"
+                ))),
+            }
+        });
+    }
+}
+
+fn decode_program_inner(bytes: &[u8]) -> Result<Program, FlatError> {
     let mut reader = BitReader::new(bytes);
     let major = reader.read_varuint_u64()? as u32;
     let minor = reader.read_varuint_u64()? as u32;
@@ -390,8 +419,18 @@ fn decode_term(r: &mut BitReader<'_>) -> Result<Term, FlatError> {
         6 => Ok(Term::Error),
         7 => {
             let btag = r.read_bits(7)? as u8;
-            let b = Builtin::from_flat_tag(btag)
-                .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?;
+            let b = if btag == 127 {
+                let ext = r.read_varuint_u64()?;
+                let ext_id = u32::try_from(ext).map_err(|_| {
+                    FlatError::new(format!("extended builtin ext_id {ext} out of range"))
+                })?;
+                Builtin::from_ext_id(ext_id).ok_or_else(|| {
+                    FlatError::new(format!("unknown extended builtin ext_id {ext_id}"))
+                })?
+            } else {
+                Builtin::from_flat_tag(btag)
+                    .ok_or_else(|| FlatError::new(format!("unknown builtin flat tag {btag}")))?
+            };
             Ok(Term::Builtin(b))
         }
         8 => {
@@ -563,59 +602,74 @@ pub fn encode_program(prog: &Program) -> Vec<u8> {
 }
 
 fn encode_term(w: &mut BitWriter, term: &Term) {
-    match term {
-        Term::Var(name) => {
-            w.write_bits(0, 4);
-            w.write_varuint_u64(name.index as u64);
-        }
-        Term::Delay(inner) => {
-            w.write_bits(1, 4);
-            encode_term(w, inner);
-        }
-        Term::Lam { body, .. } => {
-            w.write_bits(2, 4);
-            encode_term(w, body);
-        }
-        Term::Apply(f, a) => {
-            w.write_bits(3, 4);
-            encode_term(w, f);
-            encode_term(w, a);
-        }
-        Term::Constant(c) => {
-            w.write_bits(4, 4);
-            encode_constant(w, c);
-        }
-        Term::Force(inner) => {
-            w.write_bits(5, 4);
-            encode_term(w, inner);
-        }
-        Term::Error => {
-            w.write_bits(6, 4);
-        }
-        Term::Builtin(b) => {
-            w.write_bits(7, 4);
-            w.write_bits(b.flat_tag() as u64, 7);
-        }
-        Term::Constr { tag, fields } => {
-            w.write_bits(8, 4);
-            w.write_varuint_u64(*tag);
-            for field in fields {
-                w.write_bit(true);
-                encode_term(w, field);
-            }
-            w.write_bit(false);
-        }
-        Term::Case {
-            scrutinee,
-            branches,
-        } => {
-            w.write_bits(9, 4);
-            encode_term(w, scrutinee);
-            for branch in branches {
-                w.write_bit(true);
-                encode_term(w, branch);
-            }
-            w.write_bit(false);
+    // Iterative preorder walk: generated terms nest let/Apply chains
+    // thousands deep, so recursion here overflows small thread stacks.
+    enum Work<'a> {
+        Term(&'a Term),
+        Bit(bool),
+    }
+    let mut stack: Vec<Work<'_>> = vec![Work::Term(term)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::Bit(b) => w.write_bit(b),
+            Work::Term(term) => match term {
+                Term::Var(name) => {
+                    w.write_bits(0, 4);
+                    w.write_varuint_u64(name.index as u64);
+                }
+                Term::Delay(inner) => {
+                    w.write_bits(1, 4);
+                    stack.push(Work::Term(inner));
+                }
+                Term::Lam { body, .. } => {
+                    w.write_bits(2, 4);
+                    stack.push(Work::Term(body));
+                }
+                Term::Apply(f, a) => {
+                    w.write_bits(3, 4);
+                    stack.push(Work::Term(a));
+                    stack.push(Work::Term(f));
+                }
+                Term::Constant(c) => {
+                    w.write_bits(4, 4);
+                    encode_constant(w, c);
+                }
+                Term::Force(inner) => {
+                    w.write_bits(5, 4);
+                    stack.push(Work::Term(inner));
+                }
+                Term::Error => {
+                    w.write_bits(6, 4);
+                }
+                Term::Builtin(b) => {
+                    w.write_bits(7, 4);
+                    w.write_bits(b.flat_tag() as u64, 7);
+                    if let Some(ext_id) = b.ext_id() {
+                        w.write_varuint_u64(ext_id as u64);
+                    }
+                }
+                Term::Constr { tag, fields } => {
+                    w.write_bits(8, 4);
+                    w.write_varuint_u64(*tag);
+                    stack.push(Work::Bit(false));
+                    for field in fields.iter().rev() {
+                        stack.push(Work::Term(field));
+                        stack.push(Work::Bit(true));
+                    }
+                }
+                Term::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    w.write_bits(9, 4);
+                    stack.push(Work::Bit(false));
+                    for branch in branches.iter().rev() {
+                        stack.push(Work::Term(branch));
+                        stack.push(Work::Bit(true));
+                    }
+                    stack.push(Work::Term(scrutinee));
+                }
+            },
         }
     }
 }

@@ -64,6 +64,54 @@ pub enum Term {
     },
 }
 
+impl Drop for Term {
+    /// Dismantle deep terms iteratively. Generated programs nest
+    /// let/Apply chains thousands deep (one per frozen sequence step);
+    /// the derived drop glue recurses along the chain and overflows
+    /// 2 MiB test-thread stacks when such a term is dropped.
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            Term::Var(_) | Term::Constant(_) | Term::Error | Term::Builtin(_)
+        ) {
+            return;
+        }
+        // `Term` implements `Drop`, so children cannot be moved out of
+        // an owned term; swap each child slot for an `Error` shell and
+        // queue the extracted child instead.
+        fn take_children(term: &mut Term, work: &mut Vec<Term>) {
+            match term {
+                Term::Delay(inner) | Term::Force(inner) => {
+                    work.push(*std::mem::replace(inner, Box::new(Term::Error)))
+                }
+                Term::Lam { body, .. } => {
+                    work.push(*std::mem::replace(body, Box::new(Term::Error)))
+                }
+                Term::Apply(f, a) => {
+                    let f = std::mem::replace(f, Box::new(Term::Error));
+                    let a = std::mem::replace(a, Box::new(Term::Error));
+                    work.push(*f);
+                    work.push(*a);
+                }
+                Term::Constr { fields, .. } => work.extend(std::mem::take(fields)),
+                Term::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    work.push(*std::mem::replace(scrutinee, Box::new(Term::Error)));
+                    work.extend(std::mem::take(branches));
+                }
+                _ => {}
+            }
+        }
+        let mut work: Vec<Term> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut term) = work.pop() {
+            take_children(&mut term, &mut work);
+        }
+    }
+}
+
 /// Alpha-equivalence check for UPLC terms (ignoring binder names and version headers).
 pub fn alpha_eq_term(a: &Term, b: &Term) -> bool {
     let mut env_a = Vec::new();
@@ -254,9 +302,11 @@ impl fmt::Display for PlutusData {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone, Copy)]
 pub struct BlsG1(pub blst::blst_p1);
 
+#[cfg(feature = "bls")]
 impl BlsG1 {
     pub fn zero() -> Self {
         Self(blst::blst_p1::default())
@@ -292,12 +342,39 @@ impl BlsG1 {
     }
 }
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsG1 {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_p1_is_equal(&self.0, &other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsG1 {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlsG1(pub [u8; 48]);
+
+#[cfg(not(feature = "bls"))]
+impl BlsG1 {
+    pub fn zero() -> Self {
+        Self([0u8; 48])
+    }
+    pub fn compress(&self) -> [u8; 48] {
+        self.0
+    }
+    pub fn from_compressed(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != 48 {
+            return Err(format!(
+                "invalid G1 compressed length: {} (expected 48)",
+                bytes.len()
+            ));
+        }
+        let mut out = [0u8; 48];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+}
 
 impl fmt::Debug for BlsG1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -315,9 +392,11 @@ impl fmt::Display for BlsG1 {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone, Copy)]
 pub struct BlsG2(pub blst::blst_p2);
 
+#[cfg(feature = "bls")]
 impl BlsG2 {
     pub fn zero() -> Self {
         Self(blst::blst_p2::default())
@@ -353,12 +432,39 @@ impl BlsG2 {
     }
 }
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsG2 {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_p2_is_equal(&self.0, &other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsG2 {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlsG2(pub [u8; 96]);
+
+#[cfg(not(feature = "bls"))]
+impl BlsG2 {
+    pub fn zero() -> Self {
+        Self([0u8; 96])
+    }
+    pub fn compress(&self) -> [u8; 96] {
+        self.0
+    }
+    pub fn from_compressed(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != 96 {
+            return Err(format!(
+                "invalid G2 compressed length: {} (expected 96)",
+                bytes.len()
+            ));
+        }
+        let mut out = [0u8; 96];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+}
 
 impl fmt::Debug for BlsG2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -376,15 +482,22 @@ impl fmt::Display for BlsG2 {
     }
 }
 
+#[cfg(feature = "bls")]
 #[derive(Clone)]
 pub struct BlsMlResult(pub Box<blst::blst_fp12>);
 
+#[cfg(feature = "bls")]
 impl PartialEq for BlsMlResult {
     fn eq(&self, other: &Self) -> bool {
         unsafe { blst::blst_fp12_is_equal(&*self.0, &*other.0) }
     }
 }
+#[cfg(feature = "bls")]
 impl Eq for BlsMlResult {}
+
+#[cfg(not(feature = "bls"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct BlsMlResult(pub Box<[u8; 96]>);
 
 impl fmt::Debug for BlsMlResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -559,7 +672,7 @@ impl fmt::Display for Constant {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
-#[repr(u8)]
+#[repr(u16)]
 pub enum Builtin {
     AddInteger = 0,
     SubtractInteger = 1,
@@ -672,6 +785,55 @@ pub enum Builtin {
     FfiLoad32 = 108,
     FfiStore32 = 109,
     FfiLoadI8 = 110,
+    FfiStore8 = 111,
+    FfiLoadU8 = 112,
+    FfiLoad16 = 113,
+    FfiStore16 = 114,
+    FfiLoad64 = 115,
+    FfiStore64 = 116,
+    F32Add = 117,
+    F32Sub = 118,
+    F32Mul = 119,
+    F32Div = 120,
+    F32Lt = 121,
+    F64Add = 122,
+    F64Sub = 123,
+    F64Mul = 124,
+    F64Div = 125,
+    F64Lt = 126,
+    // `uplcrane-v2` extended builtins: Flat escape tag 127 + LEB128 `ext_id`.
+    // Discriminants are `127 + ext_id` (0..=30), contiguous after 126.
+    MemLoadI8 = 127,
+    MemLoadU8 = 128,
+    MemLoadI16 = 129,
+    MemLoadU16 = 130,
+    MemLoadI32 = 131,
+    MemLoadU32 = 132,
+    MemLoadI64 = 133,
+    MemStore8 = 134,
+    MemStore16 = 135,
+    MemStore32 = 136,
+    MemStore64 = 137,
+    MemCopy = 138,
+    MemMove = 139,
+    MemSet = 140,
+    MemCmp = 141,
+    MemInit = 142,
+    I32Add = 143,
+    I32Sub = 144,
+    I32Mul = 145,
+    I32DivS = 146,
+    I32DivU = 147,
+    I32RemS = 148,
+    I32RemU = 149,
+    I32And = 150,
+    I32Or = 151,
+    I32Xor = 152,
+    I32Shl = 153,
+    I32ShrU = 154,
+    I32Sar = 155,
+    FixedMul16 = 156,
+    FixedDiv16 = 157,
 }
 
 impl Builtin {
@@ -737,7 +899,14 @@ impl Builtin {
             | Builtin::UnValueData
             | Builtin::FfiOpen
             | Builtin::FfiAlloc
-            | Builtin::FfiFree => 1,
+            | Builtin::FfiFree
+            | Builtin::MemLoadI8
+            | Builtin::MemLoadU8
+            | Builtin::MemLoadI16
+            | Builtin::MemLoadU16
+            | Builtin::MemLoadI32
+            | Builtin::MemLoadU32
+            | Builtin::MemLoadI64 => 1,
 
             Builtin::AddInteger
             | Builtin::SubtractInteger
@@ -790,7 +959,40 @@ impl Builtin {
             | Builtin::FfiRead
             | Builtin::FfiWrite
             | Builtin::FfiLoad32
-            | Builtin::FfiLoadI8 => 2,
+            | Builtin::FfiLoadI8
+            | Builtin::FfiLoadU8
+            | Builtin::FfiLoad16
+            | Builtin::FfiLoad64
+            | Builtin::F32Add
+            | Builtin::F32Sub
+            | Builtin::F32Mul
+            | Builtin::F32Div
+            | Builtin::F32Lt
+            | Builtin::F64Add
+            | Builtin::F64Sub
+            | Builtin::F64Mul
+            | Builtin::F64Div
+            | Builtin::F64Lt
+            | Builtin::MemStore8
+            | Builtin::MemStore16
+            | Builtin::MemStore32
+            | Builtin::MemStore64
+            | Builtin::MemInit
+            | Builtin::I32Add
+            | Builtin::I32Sub
+            | Builtin::I32Mul
+            | Builtin::I32DivS
+            | Builtin::I32DivU
+            | Builtin::I32RemS
+            | Builtin::I32RemU
+            | Builtin::I32And
+            | Builtin::I32Or
+            | Builtin::I32Xor
+            | Builtin::I32Shl
+            | Builtin::I32ShrU
+            | Builtin::I32Sar
+            | Builtin::FixedMul16
+            | Builtin::FixedDiv16 => 2,
 
             Builtin::SliceByteString
             | Builtin::VerifyEd25519Signature
@@ -806,7 +1008,14 @@ impl Builtin {
             | Builtin::ExpModInteger
             | Builtin::LookupCoin
             | Builtin::FfiCall
-            | Builtin::FfiStore32 => 3,
+            | Builtin::FfiStore32
+            | Builtin::FfiStore8
+            | Builtin::FfiStore16
+            | Builtin::FfiStore64
+            | Builtin::MemCopy
+            | Builtin::MemMove
+            | Builtin::MemSet
+            | Builtin::MemCmp => 3,
 
             Builtin::InsertCoin => 4,
 
@@ -927,6 +1136,53 @@ impl Builtin {
             Builtin::FfiLoad32 => "ffiLoad32",
             Builtin::FfiStore32 => "ffiStore32",
             Builtin::FfiLoadI8 => "ffiLoadI8",
+            Builtin::FfiStore8 => "ffiStore8",
+            Builtin::FfiLoadU8 => "ffiLoadU8",
+            Builtin::FfiLoad16 => "ffiLoad16",
+            Builtin::FfiStore16 => "ffiStore16",
+            Builtin::FfiLoad64 => "ffiLoad64",
+            Builtin::FfiStore64 => "ffiStore64",
+            Builtin::F32Add => "f32Add",
+            Builtin::F32Sub => "f32Sub",
+            Builtin::F32Mul => "f32Mul",
+            Builtin::F32Div => "f32Div",
+            Builtin::F32Lt => "f32Lt",
+            Builtin::F64Add => "f64Add",
+            Builtin::F64Sub => "f64Sub",
+            Builtin::F64Mul => "f64Mul",
+            Builtin::F64Div => "f64Div",
+            Builtin::F64Lt => "f64Lt",
+            Builtin::MemLoadI8 => "memLoadI8",
+            Builtin::MemLoadU8 => "memLoadU8",
+            Builtin::MemLoadI16 => "memLoadI16",
+            Builtin::MemLoadU16 => "memLoadU16",
+            Builtin::MemLoadI32 => "memLoadI32",
+            Builtin::MemLoadU32 => "memLoadU32",
+            Builtin::MemLoadI64 => "memLoadI64",
+            Builtin::MemStore8 => "memStore8",
+            Builtin::MemStore16 => "memStore16",
+            Builtin::MemStore32 => "memStore32",
+            Builtin::MemStore64 => "memStore64",
+            Builtin::MemCopy => "memCopy",
+            Builtin::MemMove => "memMove",
+            Builtin::MemSet => "memSet",
+            Builtin::MemCmp => "memCmp",
+            Builtin::MemInit => "memInit",
+            Builtin::I32Add => "i32Add",
+            Builtin::I32Sub => "i32Sub",
+            Builtin::I32Mul => "i32Mul",
+            Builtin::I32DivS => "i32DivS",
+            Builtin::I32DivU => "i32DivU",
+            Builtin::I32RemS => "i32RemS",
+            Builtin::I32RemU => "i32RemU",
+            Builtin::I32And => "i32And",
+            Builtin::I32Or => "i32Or",
+            Builtin::I32Xor => "i32Xor",
+            Builtin::I32Shl => "i32Shl",
+            Builtin::I32ShrU => "i32ShrU",
+            Builtin::I32Sar => "i32Sar",
+            Builtin::FixedMul16 => "fixedMul16",
+            Builtin::FixedDiv16 => "fixedDiv16",
         }
     }
 
@@ -1043,18 +1299,105 @@ impl Builtin {
             "ffiLoad32" => Builtin::FfiLoad32,
             "ffiStore32" => Builtin::FfiStore32,
             "ffiLoadI8" => Builtin::FfiLoadI8,
+            "ffiStore8" => Builtin::FfiStore8,
+            "ffiLoadU8" => Builtin::FfiLoadU8,
+            "ffiLoad16" => Builtin::FfiLoad16,
+            "ffiStore16" => Builtin::FfiStore16,
+            "ffiLoad64" => Builtin::FfiLoad64,
+            "ffiStore64" => Builtin::FfiStore64,
+            "f32Add" => Builtin::F32Add,
+            "f32Sub" => Builtin::F32Sub,
+            "f32Mul" => Builtin::F32Mul,
+            "f32Div" => Builtin::F32Div,
+            "f32Lt" => Builtin::F32Lt,
+            "f64Add" => Builtin::F64Add,
+            "f64Sub" => Builtin::F64Sub,
+            "f64Mul" => Builtin::F64Mul,
+            "f64Div" => Builtin::F64Div,
+            "f64Lt" => Builtin::F64Lt,
+            "memLoadI8" => Builtin::MemLoadI8,
+            "memLoadU8" => Builtin::MemLoadU8,
+            "memLoadI16" => Builtin::MemLoadI16,
+            "memLoadU16" => Builtin::MemLoadU16,
+            "memLoadI32" => Builtin::MemLoadI32,
+            "memLoadU32" => Builtin::MemLoadU32,
+            "memLoadI64" => Builtin::MemLoadI64,
+            "memStore8" => Builtin::MemStore8,
+            "memStore16" => Builtin::MemStore16,
+            "memStore32" => Builtin::MemStore32,
+            "memStore64" => Builtin::MemStore64,
+            "memCopy" => Builtin::MemCopy,
+            "memMove" => Builtin::MemMove,
+            "memSet" => Builtin::MemSet,
+            "memCmp" => Builtin::MemCmp,
+            "memInit" => Builtin::MemInit,
+            "i32Add" => Builtin::I32Add,
+            "i32Sub" => Builtin::I32Sub,
+            "i32Mul" => Builtin::I32Mul,
+            "i32DivS" => Builtin::I32DivS,
+            "i32DivU" => Builtin::I32DivU,
+            "i32RemS" => Builtin::I32RemS,
+            "i32RemU" => Builtin::I32RemU,
+            "i32And" => Builtin::I32And,
+            "i32Or" => Builtin::I32Or,
+            "i32Xor" => Builtin::I32Xor,
+            "i32Shl" => Builtin::I32Shl,
+            "i32ShrU" => Builtin::I32ShrU,
+            "i32Sar" => Builtin::I32Sar,
+            "fixedMul16" => Builtin::FixedMul16,
+            "fixedDiv16" => Builtin::FixedDiv16,
             _ => return None,
         })
     }
 
+    /// Internal builtin id passed to runtime helpers: `0..=126` for the
+    /// standard builtins, `127 + ext_id` (`127..=157`) for `uplcrane-v2`.
+    pub const fn builtin_id(self) -> u32 {
+        self as u16 as u32
+    }
+
+    /// `Some(ext_id)` for `uplcrane-v2` builtins (`ext_id` 0..=30), else `None`.
+    pub const fn ext_id(self) -> Option<u32> {
+        let id = self.builtin_id();
+        if id >= 127 {
+            Some(id - 127)
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_extended(self) -> bool {
+        self.builtin_id() >= 127
+    }
+
+    /// 7-bit Flat tag: the standard tag `0..=126`, or the escape `127`
+    /// for extended builtins (followed by a LEB128 `ext_id`).
     pub const fn flat_tag(self) -> u8 {
-        self as u8
+        let id = self.builtin_id();
+        if id >= 127 { 127 } else { id as u8 }
     }
 
     pub const fn from_flat_tag(tag: u8) -> Option<Self> {
-        if tag <= 110 {
-            // Safety: `Builtin` has contiguous repr(u8) discriminants 0..=110.
-            Some(unsafe { std::mem::transmute::<u8, Builtin>(tag) })
+        if tag <= 126 {
+            // Safety: `Builtin` has contiguous repr(u16) discriminants 0..=157.
+            Some(unsafe { std::mem::transmute::<u16, Builtin>(tag as u16) })
+        } else {
+            None
+        }
+    }
+
+    pub const fn from_builtin_id(id: u32) -> Option<Self> {
+        if id <= 157 {
+            // Safety: discriminants are contiguous 0..=157.
+            Some(unsafe { std::mem::transmute::<u16, Builtin>(id as u16) })
+        } else {
+            None
+        }
+    }
+
+    pub const fn from_ext_id(ext_id: u32) -> Option<Self> {
+        if ext_id <= 30 {
+            Self::from_builtin_id(127 + ext_id)
         } else {
             None
         }

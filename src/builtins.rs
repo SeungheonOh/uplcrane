@@ -1,8 +1,12 @@
 use blake2::digest::consts::{U28, U32};
 use blake2::{Blake2b, Digest as _};
+#[cfg(feature = "verify")]
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
+#[cfg(feature = "verify")]
 use k256::ecdsa::signature::hazmat::PrehashVerifier;
+#[cfg(feature = "verify")]
 use k256::ecdsa::{Signature as EcdsaSig, VerifyingKey as EcdsaVk};
+#[cfg(feature = "verify")]
 use k256::schnorr::{Signature as SchnorrSig, VerifyingKey as SchnorrVk};
 use num_bigint::{BigInt, Sign};
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -68,6 +72,40 @@ pub fn i64_mod_floor(a: i64, b: i64) -> Result<i64, EvalError> {
     } else {
         Ok(r)
     }
+}
+
+/// IEEE-754 `f32` ops on raw 32-bit patterns (inputs already validated to `0..2^32`).
+pub fn f32_add(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) + f32::from_bits(b)).to_bits()
+}
+pub fn f32_sub(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) - f32::from_bits(b)).to_bits()
+}
+pub fn f32_mul(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) * f32::from_bits(b)).to_bits()
+}
+pub fn f32_div(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) / f32::from_bits(b)).to_bits()
+}
+pub fn f32_lt(a: u32, b: u32) -> bool {
+    f32::from_bits(a) < f32::from_bits(b)
+}
+
+/// IEEE-754 `f64` ops on raw 64-bit patterns carried as signed `i64` two's-complement.
+pub fn f64_add(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) + f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_sub(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) - f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_mul(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) * f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_div(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) / f64::from_bits(b as u64)).to_bits() as i64
+}
+pub fn f64_lt(a: i64, b: i64) -> bool {
+    f64::from_bits(a as u64) < f64::from_bits(b as u64)
 }
 
 pub fn cons_bytestring(byte: &BigInt, bs: &[u8]) -> Result<Vec<u8>, EvalError> {
@@ -141,6 +179,9 @@ pub fn decode_utf8(bs: &[u8]) -> Result<String, EvalError> {
         .map_err(|e| EvalError::BuiltinError(format!("invalid UTF-8: {e}")))
 }
 
+#[cfg(feature = "verify")]
+mod verify_imp {
+    use super::*;
 pub fn verify_ed25519_signature(vk: &[u8], msg: &[u8], sig: &[u8]) -> Result<bool, EvalError> {
     let vk_arr: &[u8; 32] = vk.try_into().map_err(|_| {
         EvalError::BuiltinError(format!(
@@ -219,6 +260,23 @@ pub fn verify_schnorr_secp256k1_signature(
     Ok(verifying_key.verify_raw(msg, &signature).is_ok())
 }
 
+
+}
+#[cfg(feature = "verify")]
+pub use verify_imp::*;
+
+#[cfg(not(feature = "verify"))]
+pub fn verify_ed25519_signature(_vk: &[u8], _msg: &[u8], _sig: &[u8]) -> Result<bool, EvalError> {
+    Err(EvalError::BuiltinError("verifyEd25519Signature unavailable without the `verify` feature".into()))
+}
+#[cfg(not(feature = "verify"))]
+pub fn verify_ecdsa_secp256k1_signature(_vk: &[u8], _msg: &[u8], _sig: &[u8]) -> Result<bool, EvalError> {
+    Err(EvalError::BuiltinError("verifyEcdsaSecp256k1Signature unavailable without the `verify` feature".into()))
+}
+#[cfg(not(feature = "verify"))]
+pub fn verify_schnorr_secp256k1_signature(_vk: &[u8], _msg: &[u8], _sig: &[u8]) -> Result<bool, EvalError> {
+    Err(EvalError::BuiltinError("verifySchnorrSecp256k1Signature unavailable without the `verify` feature".into()))
+}
 // =========================================================================
 // Canonical PlutusData CBOR serialisation (matching PlutusCore.Data)
 // =========================================================================
@@ -360,6 +418,12 @@ fn bls_scalar_mod_r_le(s: &BigInt) -> ([u8; 32], bool) {
     (out, neg)
 }
 
+#[cfg(feature = "bls")]
+mod bls_imp {
+    use super::{bls_scalar_mod_r_le, check_msm_scalar_bounds};
+    use crate::ast::{BlsG1, BlsG2, BlsMlResult, EvalError};
+    use num_bigint::BigInt;
+    use num_traits::Zero;
 pub fn bls_g1_add(a: &BlsG1, b: &BlsG1) -> BlsG1 {
     let mut out = blst::blst_p1::default();
     unsafe { blst::blst_p1_add_or_double(&mut out, &a.0, &b.0) };
@@ -503,6 +567,42 @@ pub fn bls_mul_ml_result(a: &BlsMlResult, b: &BlsMlResult) -> BlsMlResult {
 pub fn bls_final_verify(a: &BlsMlResult, b: &BlsMlResult) -> bool {
     unsafe { blst::blst_fp12_finalverify(&*a.0, &*b.0) }
 }
+
+
+}
+#[cfg(feature = "bls")]
+pub use bls_imp::*;
+
+#[cfg(not(feature = "bls"))]
+pub fn bls_unavailable() -> EvalError {
+    EvalError::BuiltinError("BLS12-381 builtins unavailable without the `bls` feature".into())
+}
+#[cfg(not(feature = "bls"))]
+pub fn bls_g1_add(_a: &BlsG1, _b: &BlsG1) -> BlsG1 { BlsG1::zero() }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g1_neg(_a: &BlsG1) -> BlsG1 { BlsG1::zero() }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g1_scalar_mul(_s: &BigInt, _p: &BlsG1) -> Result<BlsG1, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g1_hash_to_group(_msg: &[u8], _dst: &[u8]) -> Result<BlsG1, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g1_msm(_scalars: &[BigInt], _points: &[BlsG1]) -> Result<BlsG1, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g2_add(_a: &BlsG2, _b: &BlsG2) -> BlsG2 { BlsG2::zero() }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g2_neg(_a: &BlsG2) -> BlsG2 { BlsG2::zero() }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g2_scalar_mul(_s: &BigInt, _p: &BlsG2) -> Result<BlsG2, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g2_hash_to_group(_msg: &[u8], _dst: &[u8]) -> Result<BlsG2, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_g2_msm(_scalars: &[BigInt], _points: &[BlsG2]) -> Result<BlsG2, EvalError> { Err(bls_unavailable()) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_miller_loop(_p: &BlsG1, _q: &BlsG2) -> BlsMlResult { BlsMlResult(Box::new([0u8; 96])) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_mul_ml_result(a: &BlsMlResult, _b: &BlsMlResult) -> BlsMlResult { BlsMlResult(Box::new(*a.0)) }
+#[cfg(not(feature = "bls"))]
+pub fn bls_final_verify(_a: &BlsMlResult, _b: &BlsMlResult) -> bool { false }
 
 // =========================================================================
 // CIP-121 / CIP-122 / CIP-123 Bitwise & Integer<->ByteString

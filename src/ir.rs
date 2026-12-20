@@ -151,6 +151,122 @@ pub enum IrExpr {
     UnboundVar(String),
 }
 
+impl Drop for IrExpr {
+    /// Dismantle deep IR bodies iteratively: `Let` chains mirror the
+    /// source term's sequence depth (thousands), and derived drop
+    /// recursion overflows 2 MiB test-thread stacks.
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            IrExpr::Var(_)
+                | IrExpr::Fixnum(_)
+                | IrExpr::Bool(_)
+                | IrExpr::Unit
+                | IrExpr::Const(_)
+                | IrExpr::Error
+                | IrExpr::BuiltinVal(_)
+                | IrExpr::MakeClosure { .. }
+                | IrExpr::MakeDelay { .. }
+                | IrExpr::CallCaseTarget { .. }
+                | IrExpr::UnboundVar(_)
+        ) {
+            return;
+        }
+        // `IrExpr` implements `Drop`, so children cannot be moved out
+        // of an owned expr; swap each child slot for an `Error` shell
+        // and queue the extracted child instead.
+        fn take_children(expr: &mut IrExpr, work: &mut Vec<IrExpr>) {
+            fn take_box(slot: &mut Box<IrExpr>) -> IrExpr {
+                *std::mem::replace(slot, Box::new(IrExpr::Error))
+            }
+            match expr {
+                IrExpr::Let { rhs, body, .. } => {
+                    let rhs = take_box(rhs);
+                    let body = take_box(body);
+                    work.push(rhs);
+                    work.push(body);
+                }
+                IrExpr::AddSteps { inner, .. } => work.push(take_box(inner)),
+                IrExpr::Apply { func, arg } => {
+                    let func = take_box(func);
+                    let arg = take_box(arg);
+                    work.push(func);
+                    work.push(arg);
+                }
+                IrExpr::Force { expr } => work.push(take_box(expr)),
+                IrExpr::SaturatedBuiltin { args, .. } => {
+                    work.extend(std::mem::take(args))
+                }
+                IrExpr::IfThenElse {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let cond = take_box(cond);
+                    let then_branch = take_box(then_branch);
+                    let else_branch = take_box(else_branch);
+                    work.push(cond);
+                    work.push(then_branch);
+                    work.push(else_branch);
+                }
+                IrExpr::ChooseList {
+                    list,
+                    nil_branch,
+                    cons_branch,
+                    ..
+                } => {
+                    let list = take_box(list);
+                    let nil_branch = take_box(nil_branch);
+                    let cons_branch = take_box(cons_branch);
+                    work.push(list);
+                    work.push(nil_branch);
+                    work.push(cons_branch);
+                }
+                IrExpr::Constr { fields, .. } => work.extend(std::mem::take(fields)),
+                IrExpr::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    let scrutinee = take_box(scrutinee);
+                    work.push(scrutinee);
+                    work.extend(
+                        std::mem::take(branches)
+                            .into_iter()
+                            .map(|b| b.fallback),
+                    );
+                }
+                IrExpr::InlineCase {
+                    scrutinee,
+                    branches,
+                } => {
+                    let scrutinee = take_box(scrutinee);
+                    work.push(scrutinee);
+                    for branch in std::mem::take(branches) {
+                        work.push(*branch.body);
+                        if let Some(fallback) = branch.fallback {
+                            work.push(*fallback);
+                        }
+                    }
+                }
+                IrExpr::LoopContinue { args, .. } => {
+                    work.extend(std::mem::take(args))
+                }
+                IrExpr::CallLoop { args, .. } => work.extend(std::mem::take(args)),
+                _ => {}
+            }
+        }
+        let mut work: Vec<IrExpr> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut expr) = work.pop() {
+            take_children(&mut expr, &mut work);
+        }
+    }
+}
+
+/// Maximum live loop-carried variables for Tier-2 `FuncKind::Loop` detection.
+pub const MAX_LOOP_ARITY: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CombKind {
     Z1,
@@ -212,6 +328,9 @@ struct Lowerer {
     constants: Vec<Constant>,
     keep_readback: bool,
     comb_by_abs_depth: Vec<(usize, CombKind)>,
+    /// Bindings holding a `Constr(0, [...])` whose fields may be combinators:
+    /// abs depth -> per-field combinator kind (for `Case` propagation).
+    packed_comb_by_abs_depth: Vec<(usize, Vec<Option<CombKind>>)>,
     active_loops_by_self: Vec<(usize, LoopScope)>,
     let_loops_by_abs_depth: Vec<(usize, LetLoopBinding)>,
     in_tail: bool,
@@ -226,6 +345,7 @@ impl Lowerer {
             constants: Vec::new(),
             keep_readback,
             comb_by_abs_depth: Vec::new(),
+            packed_comb_by_abs_depth: Vec::new(),
             active_loops_by_self: Vec::new(),
             let_loops_by_abs_depth: Vec::new(),
             in_tail: false,
@@ -371,6 +491,13 @@ impl Lowerer {
         if self.comb_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
             self.comb_by_abs_depth.pop();
         }
+        if self
+            .packed_comb_by_abs_depth
+            .last()
+            .is_some_and(|&(d, _)| d == abs_depth)
+        {
+            self.packed_comb_by_abs_depth.pop();
+        }
         if self.let_loops_by_abs_depth.last().is_some_and(|&(d, _)| d == abs_depth) {
             self.let_loops_by_abs_depth.pop();
         }
@@ -439,6 +566,35 @@ impl Lowerer {
         res
     }
 
+    fn comb_kind_at_abs(&self, abs: usize) -> Option<CombKind> {
+        self.comb_by_abs_depth
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == abs)
+            .map(|&(_, ck)| ck)
+    }
+
+    fn packed_combs_at_abs(&self, abs: usize) -> Option<Vec<Option<CombKind>>> {
+        self.packed_comb_by_abs_depth
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == abs)
+            .map(|(_, fields)| fields.clone())
+    }
+
+    /// Per-field combinator kinds if `scrutinee` is a packed
+    /// `Constr(0, [...])` literal or a variable bound to one.
+    fn packed_combs_for_scrutinee(&self, scrutinee: &Term) -> Vec<Option<CombKind>> {
+        match scrutinee {
+            Term::Constr { fields, .. } => fields.iter().map(|f| self.detect_comb_ref(f)).collect(),
+            Term::Var(v) if v.index >= 1 && v.index <= self.binding_count => {
+                let abs = self.binding_count - v.index;
+                self.packed_combs_at_abs(abs).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn detect_comb_ref(&self, term: &Term) -> Option<CombKind> {
         if let Some(ck) = detect_comb(term) {
             return Some(ck);
@@ -448,12 +604,45 @@ impl Lowerer {
             && v.index <= self.binding_count
         {
             let abs = self.binding_count - v.index;
-            return self
-                .comb_by_abs_depth
-                .iter()
-                .rev()
-                .find(|&&(d, _)| d == abs)
-                .map(|&(_, ck)| ck);
+            return self.comb_kind_at_abs(abs);
+        }
+        // See through `Case (Constr (0, [comb]), [lam f. f])` (and the
+        // variable-packed spelling) produced by Compact.prelude-style
+        // packing: the whole Case evaluates to the packed combinator.
+        if let Term::Case {
+            scrutinee,
+            branches,
+        } = term
+            && branches.len() == 1
+        {
+            let k = count_leading_lams(&branches[0]);
+            let mut cur = &branches[0];
+            for _ in 0..k {
+                match cur {
+                    Term::Lam { body, .. } => cur = body,
+                    _ => break,
+                }
+            }
+            if let Term::Var(v) = cur {
+                if v.index >= 1 && v.index <= k {
+                    let field_idx = v.index - 1;
+                    return match scrutinee.as_ref() {
+                        Term::Constr { fields, .. } if field_idx < fields.len() => {
+                            self.detect_comb_ref(&fields[field_idx])
+                        }
+                        Term::Var(sv) if sv.index >= 1 && sv.index <= self.binding_count => {
+                            let abs = self.binding_count - sv.index;
+                            self.packed_combs_at_abs(abs)
+                                .and_then(|fields| fields.into_iter().nth(field_idx).flatten())
+                        }
+                        _ => None,
+                    };
+                }
+                if v.index > k {
+                    let abs = self.binding_count + k - v.index;
+                    return self.comb_kind_at_abs(abs);
+                }
+            }
         }
         None
     }
@@ -475,7 +664,7 @@ impl Lowerer {
         while let Term::Lam { body, .. } = loop_body {
             arity += 1;
             loop_body = body;
-            if arity > 6 {
+            if arity > MAX_LOOP_ARITY {
                 return None;
             }
         }
@@ -587,6 +776,7 @@ impl Lowerer {
         &mut self,
         scrutinee: &Term,
         branches: &[Term],
+        field_combs: &[Option<CombKind>],
     ) -> Result<IrExpr, EvalError> {
         let scrutinee_ir = Box::new(self.lower_non_tail(scrutinee)?);
         let saved_tail = self.in_tail;
@@ -596,10 +786,14 @@ impl Lowerer {
             let k = count_leading_lams(b);
             let mut field_locals = Vec::with_capacity(k);
             let mut cur = b;
-            for _ in 0..k {
+            for j in 0..k {
                 let loc = self.alloc_extra_local();
                 field_locals.push(loc);
+                let abs_depth = self.binding_count;
                 self.bind_param_at(loc);
+                if let Some(Some(ck)) = field_combs.get(j) {
+                    self.comb_by_abs_depth.push((abs_depth, *ck));
+                }
                 match cur {
                     Term::Lam { body, .. } => cur = body,
                     _ => unreachable!(),
@@ -615,7 +809,7 @@ impl Lowerer {
                 if k == 0 {
                     Some(Box::new(self.lower_term(b)?))
                 } else {
-                    Some(Box::new(self.lower_case_branch(b)?.fallback))
+                    Some(Box::new(self.lower_case_branch(b, field_combs)?.fallback))
                 }
             } else {
                 None
@@ -677,17 +871,18 @@ impl Lowerer {
                 scrutinee,
                 branches,
             } => {
+                let field_combs = self.packed_combs_for_scrutinee(scrutinee);
                 if !self.active_loops_by_self.is_empty()
                     && branches.iter().any(|b| self.term_mentions_active_self(b, 0))
                 {
-                    return self.lower_inline_case(scrutinee, branches);
+                    return self.lower_inline_case(scrutinee, branches, &field_combs);
                 }
                 let scrutinee = Box::new(self.lower_non_tail(scrutinee)?);
                 let saved_tail = self.in_tail;
                 self.in_tail = false;
                 let mut lowered_branches = Vec::with_capacity(branches.len());
                 for b in branches {
-                    lowered_branches.push(self.lower_case_branch(b)?);
+                    lowered_branches.push(self.lower_case_branch(b, &field_combs)?);
                 }
                 self.in_tail = saved_tail;
                 Ok(IrExpr::Case {
@@ -898,6 +1093,7 @@ impl Lowerer {
                     enum PendingBinding {
                         None,
                         Comb(CombKind),
+                        Packed(Vec<Option<CombKind>>),
                         LetLoop(LetLoopBinding),
                     }
 
@@ -938,6 +1134,15 @@ impl Lowerer {
                                 arity,
                                 capture_abs_depths,
                             }));
+                        } else if let Term::Constr { fields, .. } = arg {
+                            let packed: Vec<Option<CombKind>> =
+                                fields.iter().map(|f| self.detect_comb_ref(f)).collect();
+                            lowered_rhs.push(self.lower_non_tail(arg)?);
+                            if packed.iter().any(|c| c.is_some()) {
+                                pending_bindings.push(PendingBinding::Packed(packed));
+                            } else {
+                                pending_bindings.push(PendingBinding::None);
+                            }
                         } else {
                             lowered_rhs.push(self.lower_non_tail(arg)?);
                             pending_bindings.push(PendingBinding::None);
@@ -956,6 +1161,9 @@ impl Lowerer {
                         match pb {
                             PendingBinding::Comb(ck) => {
                                 self.comb_by_abs_depth.push((abs_depth, ck));
+                            }
+                            PendingBinding::Packed(fields) => {
+                                self.packed_comb_by_abs_depth.push((abs_depth, fields));
                             }
                             PendingBinding::LetLoop(ll) => {
                                 self.let_loops_by_abs_depth.push((abs_depth, ll));
@@ -1006,7 +1214,11 @@ impl Lowerer {
         }
     }
 
-    fn lower_case_branch(&mut self, branch: &Term) -> Result<IrCaseBranch, EvalError> {
+    fn lower_case_branch(
+        &mut self,
+        branch: &Term,
+        field_combs: &[Option<CombKind>],
+    ) -> Result<IrCaseBranch, EvalError> {
         let k = count_leading_lams(branch);
         if k == 0 {
             let fallback = self.lower_term(branch)?;
@@ -1027,7 +1239,11 @@ impl Lowerer {
 
         self.alloc_case_target(k);
         for j in 0..k {
+            let abs_depth = self.binding_count;
             self.bind_param_at(j as LocalId);
+            if let Some(Some(ck)) = field_combs.get(j) {
+                self.comb_by_abs_depth.push((abs_depth, *ck));
+            }
         }
         let body = self.lower_term(cur)?;
         for _ in 0..k {
@@ -1474,11 +1690,43 @@ fn peel_builtin_apply<'a>(term: &'a Term) -> Option<(Builtin, Vec<&'a Term>)> {
 }
 
 pub fn lower_program(prog: &Program) -> Result<IrModule, EvalError> {
-    lower_program_impl(prog, false)
+    lower_program_on_large_stack(prog, false)
 }
 
 pub fn lower_program_with_readback(prog: &Program) -> Result<IrModule, EvalError> {
-    lower_program_impl(prog, true)
+    lower_program_on_large_stack(prog, true)
+}
+
+/// `lower_term` recurses along let/Apply chains that generated programs
+/// nest thousands deep, overflowing default 2 MiB test-thread stacks;
+/// run the lowering on a dedicated 64 MiB-stack thread.
+fn lower_program_on_large_stack(
+    prog: &Program,
+    keep_readback: bool,
+) -> Result<IrModule, EvalError> {
+    // wasm32 has no threads; the host links a large stack instead.
+    #[cfg(target_arch = "wasm32")]
+    {
+        return lower_program_impl(prog, keep_readback);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const STACK_BYTES: usize = 64 * 1024 * 1024;
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || lower_program_impl(prog, keep_readback))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(e) => Err(EvalError::TypeError(format!(
+                    "cannot spawn IR lowering thread: {e}"
+                ))),
+            }
+        });
+    }
 }
 
 fn lower_program_impl(prog: &Program, keep_readback: bool) -> Result<IrModule, EvalError> {
